@@ -79,7 +79,7 @@ A machine's settings replace the defaults, except `resumable_commands`, which ar
     - Network bytes in / out over 5 seconds
     - Load average over the last minute
     - The NixOS configuration we're currently on
-    - The Linux kernel we're currenty on
+    - The Linux kernel we're currently on
     - The NixOS configuration and kernel we expect to boot into by default
     - What the boot loader will boot by default: systemd-boot's default entry (`bootctl list`, which includes one-shot entries), or GRUB's in each /boot with a grub/grub.cfg (mirroredBoots), including grub-reboot's next_entry; and whether the UEFI firmware will do something else at the next boot (its BootNext variable is set, or OsIndications asks it to open its setup)
     - The kernel, kernel modules and initrd the machine booted with, the systemd PID 1 runs (switching re-executes it), and the system profile's, so `reboop check` can say why a reboot is needed: "new system" if the profile isn't the current configuration, and "new X" or "rebuilt X" for each part the profile has another version or build of (a kernel's modules and initrd come with it)
