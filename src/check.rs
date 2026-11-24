@@ -57,18 +57,17 @@ enum Update {
     Warning(String),
 }
 
-/// Checks `machine` over `ssh` (see [`Outcome`]), with what EDAC says about
-/// its RAM, and saves what's in its tmux servers on it, for after a crash.
-/// Tells `report` the facts as soon as they're in, and a warning if reading
-/// EDAC or saving fails.
+/// Checks `machine` over `ssh` (see [`Outcome`]), with its total usable RAM
+/// and what EDAC says about the RAM, and saves what's in its tmux servers
+/// on it, for after a crash.  Tells `report` the facts as soon as they're
+/// in, and a warning if reading the RAM's total or EDAC, or saving, fails.
 fn check_machine(ssh: &Ssh, machine: &Machine, report: &impl Fn(Update)) -> Outcome {
     let mut session = Session::open(ssh, &machine.target(), OPEN_TIMEOUT)?;
     let mut facts = preflight::gather(&mut session, &machine.hostname)?;
-    // Which isn't worth losing the facts over, as it's no reason not to reboot
-    match edac::read(&mut session) {
-        Ok(edac) => facts.edac = Some(edac),
-        Err(error) => report(Update::Warning(format!("couldn't read what EDAC says about the RAM on {}: {error:#}", machine.hostname))),
-    }
+    // Which aren't worth losing the facts over, as they're no reason not to reboot
+    let warn = |what: &str, error: &anyhow::Error| report(Update::Warning(format!("couldn't read {what} on {}: {error:#}", machine.hostname)));
+    facts.mem_total_bytes = facts::mem_total_bytes(&mut session).inspect_err(|error| warn("/proc/meminfo's MemTotal", error)).ok();
+    facts.edac = edac::read(&mut session).inspect_err(|error| warn("what EDAC says about the RAM", error)).ok();
     let blockers = preflight::blockers(machine, &facts);
     report(Update::Progress(Progress::Finishing(facts.clone(), blockers.clone())));
     // A record of what was in tmux, for after a crash (see resume::DIR),
@@ -224,11 +223,11 @@ fn tmux_cell(machine: &Machine, facts: &Facts) -> Cell {
 }
 
 /// The table row about `machine`: the facts that decide whether to reboot
-/// it, red where they block a reboot, how much RAM the kernel can use
-/// (see [`facts::mem_total_bytes`]), whether the RAM uses ECC (see
-/// [`ecc_cell`]), whether a nixos-rebuild would change it ("ok" if not,
-/// "stale" if so, "?" if that couldn't be evaluated, or nothing if it
-/// wasn't checked), why it needs a reboot (if it does),
+/// it, red where they block a reboot, its total usable RAM (see
+/// [`facts::mem_total_bytes`]; "?" if that couldn't be read), whether the
+/// RAM uses ECC (see [`ecc_cell`]), whether a nixos-rebuild would change it
+/// ("ok" if not, "stale" if so, "?" if that couldn't be evaluated, or
+/// nothing if it wasn't checked), why it needs a reboot (if it does),
 /// the kernel it runs (and the one it would boot, if different), and when
 /// that kernel was built and booted, in `zone`.  Where `progress` says the
 /// check isn't done, `spinner` stands in for what's yet to come: in the
@@ -277,7 +276,7 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
         number(preflight::root_full(machine, facts), format!("{}%", facts.root_used_percent)),
         smart_cell(facts),
         list(Red, other_reasons(facts).iter().map(String::as_str).collect()),
-        Plain.cell(human::gibibytes(facts.mem_total_bytes)).aligned(Right),
+        Plain.cell(facts.mem_total_bytes.map_or("?".to_string(), human::gibibytes)).aligned(Right),
         ecc_cell(facts.edac.as_ref()),
         rebuild,
         list(Plain, reboot_reasons.iter().map(String::as_str).collect()),
@@ -469,8 +468,8 @@ mod tests {
         facts.network_bytes_per_sec = 12_500_000.0;
         facts.load_average_1min = 12.5;
         facts.root_used_percent = 98;
-        // Less than the others have, to show that the RAM column aligns right
-        facts.mem_total_bytes = 8_011_484 * 1024;
+        // Less than in the other rows, to show that RAM totals align right
+        facts.mem_total_bytes = Some(8_011_484 * 1024);
         let crawl = Inhibitor {
             what: "shutdown".into(),
             who: "crawl".into(),
@@ -558,14 +557,14 @@ mod tests {
         let checks = [
             (&machines[0], Progress::Gathering),
             (&machines[1], Progress::Finishing(idle_facts(), vec![])),
-            (&machines[2], Progress::Finishing(idle_facts(), vec![])),
+            (&machines[2], Progress::Finishing(Facts { mem_total_bytes: None, ..idle_facts() }, vec![])),
         ];
         assert_eq!(
             table(&checks, '⠙', false, &TimeZone::UTC),
             "MACHINE  OKAY  SCRUB  NIX  TMUX  COPY     NET     LOAD  ROOT  SMART  OTHER  RAM       ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
              one      ⠙\n\
              two      yes                           1.00 kB/s  0.50   45%  ok            61.4 GiB  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
-             three    yes                           1.00 kB/s  0.50   45%  ok            61.4 GiB  yes                   6.18.54  09-25T14:35  09-30T08:27\n"
+             three    yes                           1.00 kB/s  0.50   45%  ok                   ?  yes                   6.18.54  09-25T14:35  09-30T08:27\n"
         );
     }
 
@@ -685,6 +684,7 @@ mod tests {
         assert_eq!(report["facts"]["systems"]["default_kernel"], "6.18.55");
         assert_eq!(report["facts"]["systems"]["running_kernel_built_at"], Value::Null);
         assert_eq!(report["facts"]["booted_at"], "2026-09-30T08:27:56Z");
+        assert_eq!(report["facts"]["mem_total_bytes"], 8_011_484u64 * 1024);
         assert_eq!(report["facts"]["edac"], json!({"dimm_modes": ["SECDED", "SECDED"], "corrected_errors": 3, "uncorrected_errors": 1}));
         let report = json(&Err(anyhow!("no route to host")));
         assert_eq!(report, json!({"machine": "one", "okay_to_reboot": false, "error": "no route to host"}));

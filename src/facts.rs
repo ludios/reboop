@@ -60,9 +60,9 @@ fn parse_mem_total(line: &str) -> Result<u64> {
     kibibytes.checked_mul(1024).ok_or_else(|| anyhow!(context()))
 }
 
-/// How many bytes of RAM the kernel can use: /proc/meminfo's MemTotal.  It
-/// leaves out what the firmware and the kernel reserve, so it's less than
-/// what's installed.
+/// The total usable RAM in bytes: /proc/meminfo's MemTotal, which is the
+/// installed RAM less what the firmware keeps for itself and what Linux sets
+/// aside while booting, such as the space for the kernel's code.
 pub fn mem_total_bytes(session: &mut Session) -> Result<u64> {
     parse_mem_total(&session.run_ok("grep '^MemTotal:' /proc/meminfo", QUICK)?)
 }

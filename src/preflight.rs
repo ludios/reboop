@@ -45,7 +45,8 @@ pub struct DiskFacts {
 }
 
 /// What a machine is doing that a reboot would interrupt, and what a reboot
-/// would change.
+/// would change; and, where [`gather`]'s caller fills them in, facts about
+/// the machine's RAM, which are no reason not to reboot.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Facts {
     pub boot_id: String,
@@ -57,8 +58,6 @@ pub struct Facts {
     /// As from [`boot::firmware_overrides`]
     pub firmware_overrides: Vec<String>,
     pub load_average_1min: f64,
-    /// As from [`facts::mem_total_bytes`]; no reason not to reboot.
-    pub mem_total_bytes: u64,
     /// Bytes received plus sent per second over [`NETWORK_SAMPLE`].
     pub network_bytes_per_sec: f64,
     /// As from [`facts::root_used_percent`]
@@ -78,6 +77,10 @@ pub struct Facts {
     /// The whole disks beneath the btrfs filesystems and what SMART says
     /// about them, or `None` if the machine has no smartctl.
     pub disks: Option<Vec<DiskFacts>>,
+    /// The total usable RAM in bytes, as from [`facts::mem_total_bytes`],
+    /// which [`gather`] leaves to its caller (`None`), as it's no reason not
+    /// to reboot.
+    pub mem_total_bytes: Option<u64>,
     /// What the kernel's EDAC drivers say about the RAM, as from
     /// [`crate::edac::read`], which [`gather`] leaves to its caller (`None`),
     /// as it's no reason not to reboot.
@@ -133,7 +136,6 @@ pub fn gather(session: &mut Session, hostname: &str) -> Result<Facts> {
         boot: boot::default_boots(session)?,
         firmware_overrides: boot::firmware_overrides(session)?,
         load_average_1min: facts::load_average_1min(session)?,
-        mem_total_bytes: facts::mem_total_bytes(session)?,
         network_bytes_per_sec,
         root_used_percent: facts::root_used_percent(session)?,
         busy_processes,
@@ -142,6 +144,7 @@ pub fn gather(session: &mut Session, hostname: &str) -> Result<Facts> {
         lasting_jobs,
         btrfs,
         disks,
+        mem_total_bytes: None,
         edac: None,
     })
 }
@@ -316,7 +319,6 @@ pub(crate) fn idle_facts() -> Facts {
         boot: vec![boot],
         firmware_overrides: vec![],
         load_average_1min: 0.5,
-        mem_total_bytes: 64404612 * 1024,
         network_bytes_per_sec: 1_000.0,
         root_used_percent: 45,
         busy_processes: BTreeMap::new(),
@@ -333,6 +335,7 @@ pub(crate) fn idle_facts() -> Facts {
             disk: Disk { path: "/dev/sda".into(), model: Some("QEMU HARDDISK".into()), serial: Some("QM00001".into()) },
             smart: Smart::Read { passed: Some(true), warnings: BTreeMap::new(), incomplete: None },
         }]),
+        mem_total_bytes: Some(64404612 * 1024),
         edac: Some(Edac { dimm_modes: vec!["SECDED".into(), "SECDED".into()], corrected_errors: 0, uncorrected_errors: 0 }),
     }
 }
