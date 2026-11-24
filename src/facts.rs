@@ -55,9 +55,9 @@ pub fn load_average_1min(session: &mut Session) -> Result<f64> {
 /// Parses /proc/meminfo's "MemTotal: KIBIBYTES kB" line, returning bytes.
 fn parse_mem_total(line: &str) -> Result<u64> {
     let context = || format!("unexpected MemTotal line {line:?}");
-    let kibibytes = line.strip_prefix("MemTotal:").and_then(|rest| rest.trim().strip_suffix(" kB")).ok_or_else(|| anyhow!(context()))?;
-    let kibibytes: u64 = kibibytes.parse().with_context(context)?;
-    kibibytes.checked_mul(1024).ok_or_else(|| anyhow!(context()))
+    let rest = line.strip_prefix("MemTotal:").with_context(context)?;
+    let kibibytes: u64 = rest.trim().strip_suffix(" kB").with_context(context)?.parse().with_context(context)?;
+    kibibytes.checked_mul(1024).with_context(context)
 }
 
 /// The total usable RAM in bytes: /proc/meminfo's MemTotal, which is the
