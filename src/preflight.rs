@@ -57,6 +57,8 @@ pub struct Facts {
     /// As from [`boot::firmware_overrides`]
     pub firmware_overrides: Vec<String>,
     pub load_average_1min: f64,
+    /// As from [`facts::mem_total_bytes`]; no reason not to reboot.
+    pub mem_total_bytes: u64,
     /// Bytes received plus sent per second over [`NETWORK_SAMPLE`].
     pub network_bytes_per_sec: f64,
     /// As from [`facts::root_used_percent`]
@@ -131,6 +133,7 @@ pub fn gather(session: &mut Session, hostname: &str) -> Result<Facts> {
         boot: boot::default_boots(session)?,
         firmware_overrides: boot::firmware_overrides(session)?,
         load_average_1min: facts::load_average_1min(session)?,
+        mem_total_bytes: facts::mem_total_bytes(session)?,
         network_bytes_per_sec,
         root_used_percent: facts::root_used_percent(session)?,
         busy_processes,
@@ -313,6 +316,7 @@ pub(crate) fn idle_facts() -> Facts {
         boot: vec![boot],
         firmware_overrides: vec![],
         load_average_1min: 0.5,
+        mem_total_bytes: 64404612 * 1024,
         network_bytes_per_sec: 1_000.0,
         root_used_percent: 45,
         busy_processes: BTreeMap::new(),

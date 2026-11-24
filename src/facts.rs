@@ -52,6 +52,21 @@ pub fn load_average_1min(session: &mut Session) -> Result<f64> {
     first.parse().with_context(|| format!("unexpected /proc/loadavg {loadavg:?}"))
 }
 
+/// Parses /proc/meminfo's "MemTotal: KIBIBYTES kB" line, returning bytes.
+fn parse_mem_total(line: &str) -> Result<u64> {
+    let context = || format!("unexpected MemTotal line {line:?}");
+    let kibibytes = line.strip_prefix("MemTotal:").and_then(|rest| rest.trim().strip_suffix(" kB")).ok_or_else(|| anyhow!(context()))?;
+    let kibibytes: u64 = kibibytes.parse().with_context(context)?;
+    kibibytes.checked_mul(1024).ok_or_else(|| anyhow!(context()))
+}
+
+/// How many bytes of RAM the kernel can use: /proc/meminfo's MemTotal.  It
+/// leaves out what the firmware and the kernel reserve, so it's less than
+/// what's installed.
+pub fn mem_total_bytes(session: &mut Session) -> Result<u64> {
+    parse_mem_total(&session.run_ok("grep '^MemTotal:' /proc/meminfo", QUICK)?)
+}
+
 /// Parses a path in the store printed by a command, returning its store
 /// entry: the /nix/store/HASH-NAME directory, without any path beneath it.
 fn store_entry(output: &str) -> Result<String> {
@@ -767,6 +782,16 @@ mod tests {
         assert_eq!(serde_json::to_value(failed).unwrap(), serde_json::json!({"state": "failed", "error": "NIX_PATH is empty", "nix_path": ""}));
         let unknown = Rebuild::Failed { error: "the session broke".into(), nix_path: None };
         assert_eq!(serde_json::to_value(unknown).unwrap(), serde_json::json!({"state": "failed", "error": "the session broke", "nix_path": null}));
+    }
+
+    #[test]
+    fn parses_mem_total() {
+        assert_eq!(parse_mem_total("MemTotal:       64404612 kB\n").unwrap(), 64404612 * 1024);
+        assert_eq!(parse_mem_total("MemTotal: 1 kB").unwrap(), 1024);
+        assert!(parse_mem_total("MemTotal:       64404612\n").is_err());
+        assert!(parse_mem_total("MemFree:        64404612 kB\n").is_err());
+        assert!(parse_mem_total("MemTotal:       -1 kB\n").is_err());
+        assert!(parse_mem_total(&format!("MemTotal: {} kB", u64::MAX)).is_err());
     }
 
     #[test]

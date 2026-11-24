@@ -164,6 +164,10 @@ fn identity_and_systems(vm: &Vm) -> Result<()> {
 
     let load = facts::load_average_1min(&mut session)?;
     assert!((0.0..100.0).contains(&load), "{load}");
+    // Somewhat less than the VM's 2048 MiB (see harness::start_qemu), as the
+    // firmware and the kernel reserve some of it
+    let mem_total = facts::mem_total_bytes(&mut session)?;
+    assert!((1536 << 20..2048 << 20).contains(&mem_total), "{mem_total}");
     // qemu's q35 machine has no memory controller that EDAC knows.
     assert_eq!(edac::read(&mut session)?, Edac::default());
     Ok(())

@@ -26,6 +26,12 @@ pub fn bytes(bytes: u64) -> String {
     if bytes < 1000 { format!("{bytes} B") } else { kilobytes_or_more(bytes as f64) }
 }
 
+/// Formats a byte count in GiB (2^30 bytes, as RAM is counted) with one
+/// decimal, e.g. "61.4 GiB".
+pub fn gibibytes(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
 /// Formats a rate in bytes per second, in kB/s or more so that every rate
 /// has two decimals, e.g. "0.52 kB/s" or "1.39 GB/s".
 pub fn rate(bytes_per_sec: f64) -> String {
@@ -193,6 +199,8 @@ mod tests {
         assert_eq!(bytes(u64::MAX), "18.45 EB");
         assert_eq!(rate(524.0), "0.52 kB/s");
         assert_eq!(rate(0.0), "0.00 kB/s");
+        assert_eq!(gibibytes(64404612 * 1024), "61.4 GiB");
+        assert_eq!(gibibytes(512 << 20), "0.5 GiB");
         assert_eq!(seconds(5), "5s");
         assert_eq!(seconds(210), "3m 30s");
         assert_eq!(seconds(3723), "1h 2m 3s");

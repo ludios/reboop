@@ -127,7 +127,7 @@ fn check_all(machines: &[&Machine], mut update: impl FnMut(Option<(usize, Update
 /// The activities that have columns of their own.
 const ACTIVITY_COLUMNS: [Activity; 2] = [Activity::Nix, Activity::Copy];
 
-const HEADER: [&str; 17] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "COPY", "NET", "LOAD", "ROOT", "SMART", "OTHER", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
+const HEADER: [&str; 18] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "COPY", "NET", "LOAD", "ROOT", "SMART", "OTHER", "RAM", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
 
 /// The headers centered over their columns; the rest are flush left.
 const CENTERED: [&str; 2] = ["NET", "OTHER"];
@@ -224,7 +224,8 @@ fn tmux_cell(machine: &Machine, facts: &Facts) -> Cell {
 }
 
 /// The table row about `machine`: the facts that decide whether to reboot
-/// it, red where they block a reboot, whether its RAM uses ECC (see
+/// it, red where they block a reboot, how much RAM the kernel can use
+/// (see [`facts::mem_total_bytes`]), whether the RAM uses ECC (see
 /// [`ecc_cell`]), whether a nixos-rebuild would change it ("ok" if not,
 /// "stale" if so, "?" if that couldn't be evaluated, or nothing if it
 /// wasn't checked), why it needs a reboot (if it does),
@@ -276,6 +277,7 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
         number(preflight::root_full(machine, facts), format!("{}%", facts.root_used_percent)),
         smart_cell(facts),
         list(Red, other_reasons(facts).iter().map(String::as_str).collect()),
+        Plain.cell(human::gibibytes(facts.mem_total_bytes)).aligned(Right),
         ecc_cell(facts.edac.as_ref()),
         rebuild,
         list(Plain, reboot_reasons.iter().map(String::as_str).collect()),
@@ -467,6 +469,8 @@ mod tests {
         facts.network_bytes_per_sec = 12_500_000.0;
         facts.load_average_1min = 12.5;
         facts.root_used_percent = 98;
+        // Less than the others have, to show that the RAM column aligns right
+        facts.mem_total_bytes = 8_011_484 * 1024;
         let crawl = Inhibitor {
             what: "shutdown".into(),
             who: "crawl".into(),
@@ -508,18 +512,18 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
-            "MACHINE  OKAY   SCRUB  NIX  TMUX  COPY     NET      LOAD   ROOT  SMART                                 OTHER                                 ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
-             one      no                    1        12.50 MB/s  12.50   98%  sda    btrfs balance,btrfs device trouble,switch,cryptsetup,inhibitor,jobs  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
-             two      yes                             1.00 kB/s   0.50   45%  ok                                                                          yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
+            "MACHINE  OKAY   SCRUB  NIX  TMUX  COPY     NET      LOAD   ROOT  SMART                                 OTHER                                 RAM       ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
+             one      no                    1        12.50 MB/s  12.50   98%  sda    btrfs balance,btrfs device trouble,switch,cryptsetup,inhibitor,jobs   7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
+             two      yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
              three    error\n\
-             four     yes                             1.00 kB/s   0.50   45%  ok                                                                          yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
-             five     yes                             1.00 kB/s   0.50   45%  ok                                                                          yes                                             6.18.54            09-25T14:35  09-30T08:27\n"
+             four     yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
+             five     yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  yes                                             6.18.54            09-25T14:35  09-30T08:27\n"
         );
         let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
-        assert_eq!(styles(&checks[0]), [Plain, Red, Plain, Plain, Red, Plain, Red, Red, Red, Red, Red, Yellow, Plain, Plain, Plain, Plain, Plain]);
-        assert_eq!(styles(&checks[1]), [Plain, Green, Plain, Plain, Plain, Plain, Green, Green, Green, Green, Plain, Green, Green, Plain, Plain, Plain, Plain]);
+        assert_eq!(styles(&checks[0]), [Plain, Red, Plain, Plain, Red, Plain, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
+        assert_eq!(styles(&checks[1]), [Plain, Green, Plain, Plain, Plain, Plain, Green, Green, Green, Green, Plain, Plain, Green, Green, Plain, Plain, Plain, Plain]);
         assert_eq!(styles(&checks[2])[..2], [Plain, Yellow]);
-        assert_eq!(styles(&checks[3])[12], Plain);
+        assert_eq!(styles(&checks[3])[13], Plain);
         assert!(CENTERED.iter().all(|title| HEADER.contains(title)), "a centered header isn't in HEADER");
 
         let outcomes: Vec<_> = checks.into_iter().map(|(machine, progress)| (machine, progress.into_outcome())).collect();
@@ -558,10 +562,10 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠙', false, &TimeZone::UTC),
-            "MACHINE  OKAY  SCRUB  NIX  TMUX  COPY     NET     LOAD  ROOT  SMART  OTHER  ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
+            "MACHINE  OKAY  SCRUB  NIX  TMUX  COPY     NET     LOAD  ROOT  SMART  OTHER  RAM       ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
              one      ⠙\n\
-             two      yes                           1.00 kB/s  0.50   45%  ok            yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
-             three    yes                           1.00 kB/s  0.50   45%  ok            yes                   6.18.54  09-25T14:35  09-30T08:27\n"
+             two      yes                           1.00 kB/s  0.50   45%  ok            61.4 GiB  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
+             three    yes                           1.00 kB/s  0.50   45%  ok            61.4 GiB  yes                   6.18.54  09-25T14:35  09-30T08:27\n"
         );
     }
 

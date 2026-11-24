@@ -77,6 +77,7 @@ A machine's settings replace the defaults, except `resumable_commands`, which ar
     - How full the root filesystem is (df)
     - Network bytes in / out over 5 seconds
     - Load average over the last minute
+    - How much RAM the kernel can use (`/proc/meminfo`'s MemTotal), which `reboop check` shows in GiB. It's no reason not to reboot.
     - The NixOS configuration we're currently on
     - The Linux kernel we're currenty on
     - The NixOS configuration and kernel we expect to boot into by default
