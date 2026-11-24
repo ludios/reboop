@@ -129,7 +129,7 @@ const ACTIVITY_COLUMNS: [Activity; 2] = [Activity::Nix, Activity::Copy];
 const HEADER: [&str; 18] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "COPY", "NET", "LOAD", "ROOT", "SMART", "OTHER", "RAM", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
 
 /// The headers centered over their columns; the rest are flush left.
-const CENTERED: [&str; 2] = ["NET", "OTHER"];
+const CENTERED: [&str; 3] = ["NET", "OTHER", "RAM"];
 
 /// Short names for the reasons in `facts` not to reboot that have no column
 /// of their own: boot, then btrfs, processes, inhibitors and jobs, as in
@@ -511,7 +511,7 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
-            "MACHINE  OKAY   SCRUB  NIX  TMUX  COPY     NET      LOAD   ROOT  SMART                                 OTHER                                 RAM       ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
+            "MACHINE  OKAY   SCRUB  NIX  TMUX  COPY     NET      LOAD   ROOT  SMART                                 OTHER                                   RAM     ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
              one      no                    1        12.50 MB/s  12.50   98%  sda    btrfs balance,btrfs device trouble,switch,cryptsetup,inhibitor,jobs   7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
              two      yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
              three    error\n\
@@ -561,7 +561,7 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠙', false, &TimeZone::UTC),
-            "MACHINE  OKAY  SCRUB  NIX  TMUX  COPY     NET     LOAD  ROOT  SMART  OTHER  RAM       ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
+            "MACHINE  OKAY  SCRUB  NIX  TMUX  COPY     NET     LOAD  ROOT  SMART  OTHER    RAM     ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
              one      ⠙\n\
              two      yes                           1.00 kB/s  0.50   45%  ok            61.4 GiB  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
              three    yes                           1.00 kB/s  0.50   45%  ok                   ?  yes                   6.18.54  09-25T14:35  09-30T08:27\n"
