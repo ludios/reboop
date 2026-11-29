@@ -69,7 +69,9 @@ If you can't fetch something, use google-chrome or curl_chrome152 on this machin
 
 # English
 
-Please avoid all Claudish; write briefly like a person who knows classic style i.e. _Clear and Simple as the Truth_; new English must be maximally unambiguous, even if it becomes longer. Think as a reader, and read the text every possible way. For example, never write "cannot change a hash once set" instead of "cannot change a hash (if already set)". And never something like "Make no piece picker when ..." instead of "Don't make a piece picker when"; never "needs no" instead of "doesn't need a".
+Write like a person who knows classic style i.e. _Clear and Simple as the Truth_; English must be maximally unambiguous, even if it becomes longer. Think as a reader, and read the text every possible way. For example, never write "cannot change a hash once set" instead of "cannot change a hash (if already set)".
+
+!! Important !! Negate the verb (not the noun) with e.g. "I didn't ..." or "Don't make a ..." instead of sticking "no" before some noun; very bad: "Make no piece picker when ...", "needs no", etc.
 
 If you're Claude, you can also ask Astra to rewrite stuff, with the `codex exec` command shown earlier in this file.
 
