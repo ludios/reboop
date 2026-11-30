@@ -36,10 +36,10 @@ pub struct Ram {
 /// Prints a line for each thing that [`parse`] reads: "range START END TYPE"
 /// for each range of the firmware's memory map; "module BYTE..." with the
 /// first bytes (in hex, 32 at most) of the DMI table's entry about each
-/// memory module or empty slot (type 17); "amdgpu_vram BYTES VENDOR..." for
-/// each GPU that amdgpu drives, with the vendor of each PCI function in the
-/// GPU's slot; and "stolen START END" for each range that /proc/iomem calls
-/// "Graphics Stolen Memory".
+/// memory module or empty slot (type 17); "amdgpu_vram BYTES ADDRESS
+/// VENDOR..." for each GPU that amdgpu drives, with the GPU's PCI address
+/// and the vendor of each PCI function in its slot; and "stolen START END"
+/// for each range that /proc/iomem calls "Graphics Stolen Memory".
 const READ: &str = r#"
 for dir in /sys/firmware/memmap/*; do
     # A pattern that matches nothing stays as it is.
@@ -59,7 +59,7 @@ for file in /sys/bus/pci/devices/*/mem_info_vram_total; do
     if [ -e "$file" ]; then
         device=${file%/*}
         vram=$(cat "$file") && vendors=$(cat "${device%.*}".*/vendor) || exit 1
-        echo amdgpu_vram "$vram" $vendors
+        echo amdgpu_vram "$vram" "${device##*/}" $vendors
     fi
 done
 sed -n 's/^ *\([0-9a-f]*\)-\([0-9a-f]*\) : Graphics Stolen Memory$/stolen \1 \2/p' /proc/iomem
@@ -138,11 +138,14 @@ fn parse(output: &str, usable: u64) -> Result<Ram> {
             }
             "amdgpu_vram" => {
                 let vram: u64 = words.next().with_context(context)?.parse().with_context(context)?;
-                // A GPU built into the CPU shares its slot with the CPU's
-                // other devices, and its VRAM is a part of the RAM; a
-                // graphics card has only its own functions in its slot, and
-                // VRAM of its own.
-                if words.any(|vendor| vendor == AMD_CPU_VENDOR) {
+                let address = words.next().with_context(context)?;
+                // The VRAM of a GPU built into the CPU is a part of the RAM.
+                // Such a GPU shares its slot with the CPU's other devices
+                // or, in a CPU from before Zen, is the device 01.0 of bus 00,
+                // which has only bridges and built-in devices.  A graphics
+                // card has VRAM of its own; it's behind a bridge, with only
+                // its own functions in its slot.
+                if address.ends_with(":00:01.0") || words.any(|vendor| vendor == AMD_CPU_VENDOR) {
                     gfx = add(gfx, vram)?;
                 }
             }
@@ -239,10 +242,12 @@ mod tests {
     #[test]
     fn splits_the_installed_ram() {
         let handed = 0xa0000 + 0x9ff0_0000 + 0xf_1dd8_0000u64;
-        let ram = parse(&output("amdgpu_vram 1073741824 0x1002 0x1002 0x1022 0x1022\n"), USABLE).unwrap();
+        let ram = parse(&output("amdgpu_vram 1073741824 0000:06:00.0 0x1002 0x1002 0x1022 0x1022\n"), USABLE).unwrap();
         assert_eq!(ram, Ram { installed_bytes: 64 << 30, gfx_bytes: 1 << 30, firmware_bytes: (64 << 30) - handed - (1 << 30), kernel_bytes: handed - USABLE });
         // A graphics card's VRAM isn't a part of the RAM.
-        assert_eq!(parse(&output("amdgpu_vram 17163091968 0x1002 0x1002\n"), USABLE).unwrap().gfx_bytes, 0);
+        assert_eq!(parse(&output("amdgpu_vram 17163091968 0000:03:00.0 0x1002 0x1002\n"), USABLE).unwrap().gfx_bytes, 0);
+        // A GPU built into a CPU from before Zen
+        assert_eq!(parse(&output("amdgpu_vram 536870912 0000:00:01.0 0x1002 0x1002\n"), USABLE).unwrap().gfx_bytes, 512 << 20);
         // Between the System RAM below 4 GiB and the next range
         let stolen = parse(&output("stolen a0200000 a21fffff\n"), USABLE).unwrap();
         assert_eq!(stolen, Ram { gfx_bytes: 32 << 20, firmware_bytes: ram.firmware_bytes + (1 << 30) - (32 << 20), ..ram });
@@ -252,7 +257,7 @@ mod tests {
     #[test]
     fn rejects_what_doesnt_fit() {
         let error = |output: &str, usable: u64| format!("{:#}", parse(output, usable).unwrap_err());
-        assert!(error(&output("amdgpu_vram 2147483648 0x1002 0x1022\n"), USABLE).starts_with("the video memory is 2147483648 bytes, more than"));
+        assert!(error(&output("amdgpu_vram 2147483648 0000:06:00.0 0x1002 0x1022\n"), USABLE).starts_with("the video memory is 2147483648 bytes, more than"));
         assert!(error(&output("range 0x2000000000 0x2fffffffff System RAM\n"), USABLE).starts_with("the firmware's memory map lists"));
         assert!(error(&output(""), 64 << 30).starts_with("MemTotal is"));
         assert!(error(&output("").replace("module", "nodule"), USABLE).starts_with("unexpected line \"nodule"));
@@ -260,6 +265,7 @@ mod tests {
         assert!(error(&output("").replace("System RAM", "Reserved"), USABLE).starts_with("/sys/firmware/memmap,"));
         assert!(error(&output("MemTotal: 1 kB\n"), USABLE).starts_with("unexpected line"));
         assert!(error(&output("amdgpu_vram\n"), USABLE).starts_with("unexpected line"));
+        assert!(error(&output("amdgpu_vram 1073741824\n"), USABLE).starts_with("unexpected line"));
         assert!(error(&output("stolen 9a000000\n"), USABLE).starts_with("unexpected line"));
         assert!(error(&output("range 0x0 0xfff\n"), USABLE).starts_with("unexpected line"));
         assert!(error(&output("module 11 zz\n"), USABLE).starts_with("unexpected line"));
