@@ -676,6 +676,23 @@ mod tests {
     }
 
     #[test]
+    fn shows_host_only_on_a_vm_with_ecc_host() {
+        let ecc = |ecc_host: bool, virtualization: Option<&str>| {
+            let machine = Machine { ecc_host, ..test_machine() };
+            let mut facts = idle_facts();
+            facts.edac = Some(Edac::default());
+            facts.virtualization = virtualization.map(String::from);
+            let row = table_row(&machine, &Progress::Done(Ok((facts, vec![], None))), '⠋', &TimeZone::UTC);
+            let column = HEADER.iter().position(|&title| title == "ECC").unwrap();
+            row[column].spans[0].1.clone()
+        };
+        assert_eq!(ecc(true, Some("kvm")), "host");
+        assert_eq!(ecc(true, Some("none")), "");
+        assert_eq!(ecc(true, None), "");
+        assert_eq!(ecc(false, Some("kvm")), "");
+    }
+
+    #[test]
     fn names_each_btrfs_operation_once() {
         let mut facts = idle_facts();
         facts.btrfs[0].exclusive_operation = "device replace".into();
