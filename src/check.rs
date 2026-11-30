@@ -8,7 +8,7 @@ use crate::facts::{self, Inhibitor, Rebuild};
 use crate::human::{self, Align::{Center, Left, Right}, Cell, Style, Style::{Bold, Green, Plain, Red, Yellow}};
 use crate::preflight::{self, DiskFacts, Facts};
 use crate::printer::LiveText;
-use crate::processes::Activity;
+use crate::processes::{self, Activity};
 use crate::resume::{self, Capture, Purpose};
 use crate::smart::Smart;
 use crate::ssh::{OPEN_TIMEOUT, Session, Ssh};
@@ -132,7 +132,8 @@ const CENTERED: [&str; 3] = ["NET", "OTHER", "RAM"];
 
 /// Short names for the reasons in `facts` not to reboot that don't have a
 /// column of their own: boot, then btrfs, processes, inhibitors and jobs, as
-/// in [`preflight::blockers`].
+/// in [`preflight::blockers`].  Copies go by the names of their programs
+/// (see [`processes::copy_program`]), each name once.
 fn other_reasons(facts: &Facts) -> Vec<String> {
     let mut reasons = Vec::new();
     if !preflight::boot_problems(facts).is_empty() {
@@ -143,12 +144,17 @@ fn other_reasons(facts: &Facts) -> Vec<String> {
     if facts.btrfs.iter().flat_map(|fs| &fs.devices).any(Device::has_trouble) {
         reasons.push("btrfs device trouble".to_string());
     }
-    // Nix has a column of its own.
-    for activity in facts.busy_processes.keys().filter(|&&activity| activity != Activity::Nix) {
-        reasons.push(match activity {
-            Activity::SwitchToConfiguration => "switch".to_string(),
-            _ => activity.to_string(),
-        });
+    for (activity, busy) in &facts.busy_processes {
+        match activity {
+            // NIX has a column of its own.
+            Activity::Nix => {}
+            Activity::SwitchToConfiguration => reasons.push("switch".to_string()),
+            Activity::Copy => {
+                let programs: BTreeSet<_> = busy.iter().map(|process| processes::copy_program(process).expect("activity() finds a copy by its program")).collect();
+                reasons.extend(programs);
+            }
+            _ => reasons.push(activity.to_string()),
+        }
     }
     if facts.inhibitors.iter().any(Inhibitor::blocks_shutdown) {
         reasons.push("inhibitor".to_string());
@@ -530,12 +536,12 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
-            "MACHINE  OKAY   SCRUB  NIX  TMUX                                   OTHER                                       NET      LOAD   ROOT  SMART    RAM     ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
-             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,copy,cryptsetup,inhibitor,jobs  12.50 MB/s  12.50   98%  sda     7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
-             two      yes                                                                                                 1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
+            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                       NET      LOAD   ROOT  SMART    RAM     ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
+             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs  12.50 MB/s  12.50   98%  sda     7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
+             two      yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
              three    error\n\
-             four     yes                                                                                                 1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
-             five     yes                                                                                                 1.00 kB/s   0.50   45%  ok     61.4 GiB  host                                            6.18.54            09-25T14:35  09-30T08:27\n"
+             four     yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
+             five     yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  host                                            6.18.54            09-25T14:35  09-30T08:27\n"
         );
         let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
         assert_eq!(styles(&checks[0]), [Plain, Red, Red, Red, Red, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
@@ -620,6 +626,15 @@ mod tests {
         assert_eq!(other_reasons(&facts), Vec::<String>::new());
         facts.boot[0].missing_files.push("/boot/EFI/nixos/initrd.efi".into());
         assert_eq!(other_reasons(&facts), ["boot"]);
+    }
+
+    #[test]
+    fn names_each_copy_program_once() {
+        let mut facts = idle_facts();
+        let copy = |pid, args: &str| Process { pid, ppid: 1, user: "root".into(), args: args.into() };
+        let copies = vec![copy(1, "rsync -a /a /b"), copy(2, "cp -a /c /d"), copy(3, "/run/current-system/sw/bin/rsync -a /e /f")];
+        facts.busy_processes.insert(Activity::Copy, copies);
+        assert_eq!(other_reasons(&facts), ["cp", "rsync"]);
     }
 
     #[test]

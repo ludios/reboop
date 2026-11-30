@@ -204,6 +204,14 @@ fn is_rclone_transfer(args: &str) -> bool {
     subcommand.is_some_and(|word| TRANSFERS.contains(&word))
 }
 
+/// The name of the program that makes `process` a copy, if any: one of
+/// [`COPY_PROGRAMS`], or rclone if it transfers files.  ([`activity`] can
+/// still find that the process is something else, as with a Nix builder.)
+pub fn copy_program(process: &Process) -> Option<String> {
+    let is_copy = |name: &String| COPY_PROGRAMS.contains(&name.as_str()) || (name == "rclone" && is_rclone_transfer(&process.args));
+    program_names(&process.args).into_iter().find(is_copy)
+}
+
 /// What `process` is doing that a reboot would interrupt, if anything.
 pub fn activity(process: &Process) -> Option<Activity> {
     // Builders run as the nixbld users.
@@ -221,7 +229,7 @@ pub fn activity(process: &Process) -> Option<Activity> {
         Some(Activity::Nix)
     } else if is("switch-to-configuration") {
         Some(Activity::SwitchToConfiguration)
-    } else if is_any(COPY_PROGRAMS) || (is("rclone") && is_rclone_transfer(&process.args)) {
+    } else if copy_program(process).is_some() {
         Some(Activity::Copy)
     } else if matches!(btrfs, Some("send" | "receive")) {
         Some(Activity::BtrfsSendReceive)
@@ -298,20 +306,22 @@ mod tests {
         let stc_wrapper = "/nix/store/abc-bash-5.3p9/bin/bash -e /nix/store/abc-nixos-system-foo/bin/switch-to-configuration boot";
         assert_eq!(activity_of("root", stc_wrapper), Some(Activity::SwitchToConfiguration));
         assert_eq!(activity_of("at", "tmux new -s work"), None);
-        for args in [
-            "rsync --server -logDtpre.iLsfxCIvu . /backup/",
-            "cp -a /data /backup",
-            "/run/current-system/sw/bin/mv /mnt/a/big /mnt/b/",
-            "scp -t /var/tmp/",
-            "dd if=nixos.iso of=/dev/sdb bs=4M status=progress",
-            "ddrescue /dev/sdb sdb.img sdb.map",
-            "pv nixos.iso",
-            "rclone copy /data b2:backup --transfers 8",
-            "rclone rcat remote:backup.tar",
-            "rclone cat remote:disk.img",
-            "/nix/store/abc-rclone-1.71.2/bin/rclone --config /etc/rclone.conf sync -P /data remote:data",
+        for (args, program) in [
+            ("rsync --server -logDtpre.iLsfxCIvu . /backup/", "rsync"),
+            ("cp -a /data /backup", "cp"),
+            ("/run/current-system/sw/bin/mv /mnt/a/big /mnt/b/", "mv"),
+            ("scp -t /var/tmp/", "scp"),
+            ("dd if=nixos.iso of=/dev/sdb bs=4M status=progress", "dd"),
+            ("ddrescue /dev/sdb sdb.img sdb.map", "ddrescue"),
+            ("pv nixos.iso", "pv"),
+            ("rclone copy /data b2:backup --transfers 8", "rclone"),
+            ("rclone rcat remote:backup.tar", "rclone"),
+            ("rclone cat remote:disk.img", "rclone"),
+            ("/nix/store/abc-rclone-1.71.2/bin/rclone --config /etc/rclone.conf sync -P /data remote:data", "rclone"),
+            ("/nix/store/abc-bash-5.3p9/bin/bash -e /nix/store/abc-rsync-3.4.1/bin/rsync -a /data /backup", "rsync"),
         ] {
             assert_eq!(activity_of("root", args), Some(Activity::Copy), "{args}");
+            assert_eq!(copy_program(&process("root", args)).as_deref(), Some(program), "{args}");
         }
         for args in [
             "btrfs send -p /snap/a /snap/b",
