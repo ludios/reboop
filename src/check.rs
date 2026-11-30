@@ -66,11 +66,12 @@ enum Update {
     Warning(String),
 }
 
-/// Checks `machine` over `ssh` (see [`Outcome`]), with where its RAM goes,
-/// what EDAC says about the RAM, and the kind of VM it is (if any), and
-/// saves what's in its tmux servers on it, for after a crash.  Tells
-/// `report` the facts as soon as they're in, and a warning if reading the
-/// where the RAM goes, EDAC or the kind of VM, or saving, fails.
+/// Checks `machine` over `ssh` (see [`Outcome`]), with its total usable RAM,
+/// where the rest of its installed RAM goes, what EDAC says about the RAM,
+/// and the kind of VM it is (if any), and saves what's in its tmux servers
+/// on it, for after a crash.  Tells `report` the facts as soon as they're
+/// in, and a warning for each of those four that it fails to read, and if
+/// it fails to save.
 fn check_machine(ssh: &Ssh, machine: &Machine, report: &impl Fn(Update)) -> Outcome {
     let mut session = Session::open(ssh, &machine.target(), OPEN_TIMEOUT)?;
     let mut facts = preflight::gather(&mut session, &machine.hostname)?;
