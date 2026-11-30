@@ -178,22 +178,21 @@ fn smart_cell(facts: &Facts) -> Cell {
     }
 }
 
-/// The ECC cell: if the memory controllers counted errors, as what EDAC
-/// says (`edac`) shows, how many, in yellow (e.g. "1 UE,3 CE": uncorrected
-/// and corrected); otherwise "host", in green, if `on_ecc_host` (the
-/// machine is a VM whose host's RAM uses ECC); otherwise "?" if `edac`
-/// couldn't be read, or else whether the RAM uses ECC: "yes", "no", "?" if
-/// the EDAC driver doesn't say, or nothing if no DIMM has a mode, as when
-/// no EDAC memory controller is registered.
+/// The ECC cell: "?" if what EDAC says (`edac`) couldn't be read; if the
+/// memory controllers counted errors, how many, in yellow (e.g. "1 UE,3
+/// CE": uncorrected and corrected); otherwise "host", in green, if
+/// `on_ecc_host` (the machine is a VM, and its ecc_host setting says that
+/// its host's RAM uses ECC); otherwise whether the RAM uses ECC: "yes",
+/// "no", "?" if the EDAC driver doesn't say, or nothing if no DIMM has a
+/// mode, as when no EDAC memory controller is registered.
 fn ecc_cell(edac: Option<&Edac>, on_ecc_host: bool) -> Cell {
+    let Some(edac) = edac else { return Plain.cell("?") };
     let mut errors = Vec::new();
-    if let Some(edac) = edac {
-        if edac.uncorrected_errors > 0 {
-            errors.push(format!("{} UE", edac.uncorrected_errors));
-        }
-        if edac.corrected_errors > 0 {
-            errors.push(format!("{} CE", edac.corrected_errors));
-        }
+    if edac.uncorrected_errors > 0 {
+        errors.push(format!("{} UE", edac.uncorrected_errors));
+    }
+    if edac.corrected_errors > 0 {
+        errors.push(format!("{} CE", edac.corrected_errors));
     }
     if !errors.is_empty() {
         return Yellow.cell(errors.join(","));
@@ -201,7 +200,6 @@ fn ecc_cell(edac: Option<&Edac>, on_ecc_host: bool) -> Cell {
     if on_ecc_host {
         return Green.cell("host");
     }
-    let Some(edac) = edac else { return Plain.cell("?") };
     match edac.ecc() {
         Some(true) => Green.cell("yes"),
         Some(false) => Plain.cell("no"),
@@ -667,7 +665,8 @@ mod tests {
             (cell.spans[0].0, cell.spans[0].1.clone())
         };
         assert_eq!(cell(Some(&Edac::default())), (Green, "host".into()));
-        assert_eq!(cell(None), (Green, "host".into()));
+        // Errors might have been counted.
+        assert_eq!(cell(None), (Plain, "?".into()));
         // What the VM's own EDAC says about its DIMMs doesn't matter, but
         // the errors it counted do.
         let mut edac = Edac { dimm_modes: vec!["None".into()], ..Edac::default() };
