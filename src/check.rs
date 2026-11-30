@@ -130,9 +130,9 @@ const HEADER: [&str; 17] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "OTHER", 
 /// The headers centered over their columns; the rest are flush left.
 const CENTERED: [&str; 3] = ["NET", "OTHER", "RAM"];
 
-/// Short names for the reasons in `facts` not to reboot that have no column
-/// of their own: boot, then btrfs, processes, inhibitors and jobs, as in
-/// [`preflight::blockers`].
+/// Short names for the reasons in `facts` not to reboot that don't have a
+/// column of their own: boot, then btrfs, processes, inhibitors and jobs, as
+/// in [`preflight::blockers`].
 fn other_reasons(facts: &Facts) -> Vec<String> {
     let mut reasons = Vec::new();
     if !preflight::boot_problems(facts).is_empty() {
