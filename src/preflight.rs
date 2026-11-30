@@ -46,7 +46,8 @@ pub struct DiskFacts {
 
 /// What a machine is doing that a reboot would interrupt, and what a reboot
 /// would change; and, where [`gather`]'s caller fills them in, facts about
-/// the machine's RAM, which are no reason not to reboot.
+/// the machine's RAM, and whether it's a VM, which are no reason not to
+/// reboot.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Facts {
     pub boot_id: String,
@@ -85,6 +86,10 @@ pub struct Facts {
     /// [`crate::edac::read`], which [`gather`] leaves to its caller (`None`),
     /// as it's no reason not to reboot.
     pub edac: Option<Edac>,
+    /// The kind of VM that the machine is, or "none", as from
+    /// [`facts::virtualization`], which [`gather`] leaves to its caller
+    /// (`None`), as it's no reason not to reboot.
+    pub virtualization: Option<String>,
 }
 
 /// The whole disks beneath `filesystems`, and what SMART says about them;
@@ -146,6 +151,7 @@ pub fn gather(session: &mut Session, hostname: &str) -> Result<Facts> {
         disks,
         mem_total_bytes: None,
         edac: None,
+        virtualization: None,
     })
 }
 
@@ -337,6 +343,7 @@ pub(crate) fn idle_facts() -> Facts {
         }]),
         mem_total_bytes: Some(64404612 * 1024),
         edac: Some(Edac { dimm_modes: vec!["SECDED".into(), "SECDED".into()], corrected_errors: 0, uncorrected_errors: 0 }),
+        virtualization: Some("none".into()),
     }
 }
 
@@ -355,6 +362,7 @@ pub(crate) fn test_machine() -> Machine {
         max_load_average_1min: 2.0,
         root_full_percent: 97,
         check_rebuild: true,
+        ecc_host: false,
         luks_signing_key: "/home/user/.ssh/id_ed25519.pub".into(),
         stop_services: vec![],
         tmux: crate::config::TmuxPolicy::Block,

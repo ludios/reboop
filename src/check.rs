@@ -57,10 +57,11 @@ enum Update {
     Warning(String),
 }
 
-/// Checks `machine` over `ssh` (see [`Outcome`]), with its total usable RAM
-/// and what EDAC says about the RAM, and saves what's in its tmux servers
-/// on it, for after a crash.  Tells `report` the facts as soon as they're
-/// in, and a warning if reading the RAM's total or EDAC, or saving, fails.
+/// Checks `machine` over `ssh` (see [`Outcome`]), with its total usable RAM,
+/// what EDAC says about the RAM, and the kind of VM it is (if any), and
+/// saves what's in its tmux servers on it, for after a crash.  Tells
+/// `report` the facts as soon as they're in, and a warning if reading the
+/// RAM's total, EDAC or the kind of VM, or saving, fails.
 fn check_machine(ssh: &Ssh, machine: &Machine, report: &impl Fn(Update)) -> Outcome {
     let mut session = Session::open(ssh, &machine.target(), OPEN_TIMEOUT)?;
     let mut facts = preflight::gather(&mut session, &machine.hostname)?;
@@ -68,6 +69,7 @@ fn check_machine(ssh: &Ssh, machine: &Machine, report: &impl Fn(Update)) -> Outc
     let warn = |what: &str, error: &anyhow::Error| report(Update::Warning(format!("couldn't read {what} on {}: {error:#}", machine.hostname)));
     facts.mem_total_bytes = facts::mem_total_bytes(&mut session).inspect_err(|error| warn("/proc/meminfo's MemTotal", error)).ok();
     facts.edac = edac::read(&mut session).inspect_err(|error| warn("what EDAC says about the RAM", error)).ok();
+    facts.virtualization = facts::virtualization(&mut session).inspect_err(|error| warn("what systemd-detect-virt says", error)).ok();
     let blockers = preflight::blockers(machine, &facts);
     report(Update::Progress(Progress::Finishing(facts.clone(), blockers.clone())));
     // A record of what was in tmux, for after a crash (see resume::DIR),
@@ -176,23 +178,30 @@ fn smart_cell(facts: &Facts) -> Cell {
     }
 }
 
-/// The ECC cell: "?" if what EDAC says (`edac`) couldn't be read; if the
-/// memory controllers counted errors, how many, in yellow (e.g. "1 UE,3
-/// CE": uncorrected and corrected); otherwise whether the RAM uses ECC:
-/// "yes", "no", "?" if the EDAC driver doesn't say, or nothing if no DIMM
-/// has a mode, as when no EDAC memory controller is registered.
-fn ecc_cell(edac: Option<&Edac>) -> Cell {
-    let Some(edac) = edac else { return Plain.cell("?") };
+/// The ECC cell: if the memory controllers counted errors, as what EDAC
+/// says (`edac`) shows, how many, in yellow (e.g. "1 UE,3 CE": uncorrected
+/// and corrected); otherwise "host", in green, if `on_ecc_host` (the
+/// machine is a VM whose host's RAM uses ECC); otherwise "?" if `edac`
+/// couldn't be read, or else whether the RAM uses ECC: "yes", "no", "?" if
+/// the EDAC driver doesn't say, or nothing if no DIMM has a mode, as when
+/// no EDAC memory controller is registered.
+fn ecc_cell(edac: Option<&Edac>, on_ecc_host: bool) -> Cell {
     let mut errors = Vec::new();
-    if edac.uncorrected_errors > 0 {
-        errors.push(format!("{} UE", edac.uncorrected_errors));
-    }
-    if edac.corrected_errors > 0 {
-        errors.push(format!("{} CE", edac.corrected_errors));
+    if let Some(edac) = edac {
+        if edac.uncorrected_errors > 0 {
+            errors.push(format!("{} UE", edac.uncorrected_errors));
+        }
+        if edac.corrected_errors > 0 {
+            errors.push(format!("{} CE", edac.corrected_errors));
+        }
     }
     if !errors.is_empty() {
         return Yellow.cell(errors.join(","));
     }
+    if on_ecc_host {
+        return Green.cell("host");
+    }
+    let Some(edac) = edac else { return Plain.cell("?") };
     match edac.ecc() {
         Some(true) => Green.cell("yes"),
         Some(false) => Plain.cell("no"),
@@ -257,6 +266,7 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
     let scrubbing = facts.btrfs.iter().filter(|fs| fs.scrub.state == ScrubState::Running).map(|fs| fs.filesystem.mountpoint.as_str());
     let count = |activity| facts.busy_processes.get(&activity).map_or(Plain.cell(""), |processes| Red.cell(processes.len().to_string())).aligned(Right);
     let number = |over_limit: bool, text: String| (if over_limit { Red } else { Green }).cell(text).aligned(Right);
+    let in_vm = facts.virtualization.as_deref().is_some_and(|kind| kind != "none");
     let systems = &facts.systems;
     let reboot_reasons = systems.reboot_reasons();
     let kernel = if systems.default_kernel == systems.running_kernel {
@@ -277,7 +287,7 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
         smart_cell(facts),
         list(Red, other_reasons(facts).iter().map(String::as_str).collect()),
         Plain.cell(facts.mem_total_bytes.map_or("?".to_string(), human::gibibytes)).aligned(Right),
-        ecc_cell(facts.edac.as_ref()),
+        ecc_cell(facts.edac.as_ref(), machine.ecc_host && in_vm),
         rebuild,
         list(Plain, reboot_reasons.iter().map(String::as_str).collect()),
         Plain.cell(kernel),
@@ -498,16 +508,19 @@ mod tests {
     #[test]
     fn tables() {
         let named = |hostname: &str| Machine { hostname: hostname.into(), ..test_machine() };
-        let machines = [test_machine(), named("two"), named("three"), named("four"), named("five")];
+        let machines = [test_machine(), named("two"), named("three"), named("four"), Machine { ecc_host: true, ..named("five") }];
         let fresh = Rebuild::Fresh { toplevel: idle_facts().systems.default, nix_path: "nixpkgs=/var/nixpkgs".into() };
         let error = "error:\n       … while evaluating the attribute 'config'\n\n       error: attribute 'boot' missing\n       at /etc/nixos/configuration.nix:3:5:";
         let failed = Rebuild::Failed { error: error.into(), nix_path: Some("nixpkgs=/var/nixpkgs".into()) };
+        let mut vm_facts = idle_facts();
+        vm_facts.edac = Some(Edac::default());
+        vm_facts.virtualization = Some("kvm".into());
         let checks = vec![
             (&machines[0], Progress::Done(blocked_outcome())),
             (&machines[1], Progress::Done(idle_outcome(Some(fresh)))),
             (&machines[2], Progress::Done(Err(anyhow!("no route to host\nsecond line").context("failed to open a session")))),
             (&machines[3], Progress::Done(idle_outcome(Some(failed)))),
-            (&machines[4], Progress::Done(idle_outcome(None))),
+            (&machines[4], Progress::Done(Ok((vm_facts, vec![], None)))),
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
@@ -516,7 +529,7 @@ mod tests {
              two      yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
              three    error\n\
              four     yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
-             five     yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  yes                                             6.18.54            09-25T14:35  09-30T08:27\n"
+             five     yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  host                                            6.18.54            09-25T14:35  09-30T08:27\n"
         );
         let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
         assert_eq!(styles(&checks[0]), [Plain, Red, Plain, Plain, Red, Plain, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
@@ -625,7 +638,7 @@ mod tests {
     #[test]
     fn shows_ecc_in_one_cell() {
         let cell = |edac: &Edac| {
-            let cell = ecc_cell(Some(edac));
+            let cell = ecc_cell(Some(edac), false);
             (cell.spans[0].0, cell.spans[0].1.clone())
         };
         let mut edac = idle_facts().edac.unwrap();
@@ -643,8 +656,24 @@ mod tests {
         assert_eq!(cell(&Edac::default()), (Plain, "".into()));
         // A memory controller with no DIMM's mode, but with counts
         assert_eq!(cell(&Edac { corrected_errors: 1, ..Edac::default() }), (Yellow, "1 CE".into()));
-        let unread = ecc_cell(None);
+        let unread = ecc_cell(None, false);
         assert_eq!((unread.spans[0].0, unread.spans[0].1.as_str()), (Plain, "?"));
+    }
+
+    #[test]
+    fn shows_ecc_of_host() {
+        let cell = |edac: Option<&Edac>| {
+            let cell = ecc_cell(edac, true);
+            (cell.spans[0].0, cell.spans[0].1.clone())
+        };
+        assert_eq!(cell(Some(&Edac::default())), (Green, "host".into()));
+        assert_eq!(cell(None), (Green, "host".into()));
+        // What the VM's own EDAC says about its DIMMs doesn't matter, but
+        // the errors it counted do.
+        let mut edac = Edac { dimm_modes: vec!["None".into()], ..Edac::default() };
+        assert_eq!(cell(Some(&edac)), (Green, "host".into()));
+        edac.corrected_errors = 1;
+        assert_eq!(cell(Some(&edac)), (Yellow, "1 CE".into()));
     }
 
     #[test]
@@ -686,6 +715,7 @@ mod tests {
         assert_eq!(report["facts"]["booted_at"], "2026-09-30T08:27:56Z");
         assert_eq!(report["facts"]["mem_total_bytes"], 8_011_484u64 * 1024);
         assert_eq!(report["facts"]["edac"], json!({"dimm_modes": ["SECDED", "SECDED"], "corrected_errors": 3, "uncorrected_errors": 1}));
+        assert_eq!(report["facts"]["virtualization"], "none");
         let report = json(&Err(anyhow!("no route to host")));
         assert_eq!(report, json!({"machine": "one", "okay_to_reboot": false, "error": "no route to host"}));
     }

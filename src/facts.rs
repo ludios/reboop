@@ -67,6 +67,26 @@ pub fn mem_total_bytes(session: &mut Session) -> Result<u64> {
     parse_mem_total(&session.run_ok("grep '^MemTotal:' /proc/meminfo", QUICK)?)
 }
 
+/// What `systemd-detect-virt --vm` says, given its exit `status` and what
+/// it printed (`stdout`): in a VM, the hypervisor's name, with status 0;
+/// otherwise "none", with status 1.  `None` if it says anything else.
+fn parse_virtualization(status: i32, stdout: &str) -> Option<String> {
+    let name = stdout.strip_suffix('\n')?;
+    let expected_status = if name == "none" { 1 } else { 0 };
+    let valid = status == expected_status && !name.is_empty() && !name.contains(char::is_whitespace);
+    valid.then(|| name.to_string())
+}
+
+/// The kind of VM that the machine is, as systemd-detect-virt names it
+/// (e.g. "kvm", "microsoft" or "vmware"), or "none" if it isn't a VM.
+pub fn virtualization(session: &mut Session) -> Result<String> {
+    let script = "systemd-detect-virt --vm";
+    let output = session.run(script, QUICK)?;
+    let stdout = output.stdout_text();
+    parse_virtualization(output.status, &stdout)
+        .ok_or_else(|| anyhow!("{script:?} exited with status {} and printed {stdout:?}: {}", output.status, output.stderr_text()))
+}
+
 /// Parses a path in the store printed by a command, returning its store
 /// entry: the /nix/store/HASH-NAME directory, without any path beneath it.
 fn store_entry(output: &str) -> Result<String> {
@@ -634,6 +654,18 @@ mod tests {
         assert!(parse_df_percent("Use%\n  -\n").is_err());
         assert!(parse_df_percent("Use%\n 45%\n 46%\n").is_err());
         assert_eq!(parse_df_percent("Use%\n103%\n").unwrap(), 100);
+    }
+
+    #[test]
+    fn parses_virtualization() {
+        assert_eq!(parse_virtualization(0, "kvm\n").as_deref(), Some("kvm"));
+        assert_eq!(parse_virtualization(1, "none\n").as_deref(), Some("none"));
+        assert_eq!(parse_virtualization(0, "none\n"), None);
+        assert_eq!(parse_virtualization(1, "kvm\n"), None);
+        assert_eq!(parse_virtualization(127, ""), None);
+        assert_eq!(parse_virtualization(0, "\n"), None);
+        assert_eq!(parse_virtualization(0, "kvm"), None);
+        assert_eq!(parse_virtualization(0, "kvm\nqemu\n"), None);
     }
 
     #[test]

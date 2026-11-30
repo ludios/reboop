@@ -170,6 +170,9 @@ fn identity_and_systems(vm: &Vm) -> Result<()> {
     assert!((1536 << 20..2048 << 20).contains(&mem_total), "{mem_total}");
     // qemu's q35 machine has no memory controller that EDAC knows.
     assert_eq!(edac::read(&mut session)?, Edac::default());
+    // "qemu" without KVM
+    let virtualization = facts::virtualization(&mut session)?;
+    assert!(["kvm", "qemu"].contains(&virtualization.as_str()), "{virtualization}");
     Ok(())
 }
 
@@ -344,6 +347,7 @@ fn vm_machine(vm: &Vm) -> Machine {
         max_load_average_1min: 100.0,
         root_full_percent: 97,
         check_rebuild: true,
+        ecc_host: false,
         luks_signing_key: "/nonexistent".into(),
         stop_services: vec!["reboop-test-sleep.service".into(), "reboop-test-nonexistent.service".into()],
         tmux: TmuxPolicy::Block,
