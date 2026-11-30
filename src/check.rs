@@ -9,6 +9,7 @@ use crate::human::{self, Align::{Center, Left, Right}, Cell, Style, Style::{Bold
 use crate::preflight::{self, DiskFacts, Facts};
 use crate::printer::LiveText;
 use crate::processes::{self, Activity};
+use crate::ram::{self, Ram};
 use crate::resume::{self, Capture, Purpose};
 use crate::smart::Smart;
 use crate::ssh::{OPEN_TIMEOUT, Session, Ssh};
@@ -57,17 +58,17 @@ enum Update {
     Warning(String),
 }
 
-/// Checks `machine` over `ssh` (see [`Outcome`]), with its total usable RAM,
+/// Checks `machine` over `ssh` (see [`Outcome`]), with where its RAM goes,
 /// what EDAC says about the RAM, and the kind of VM it is (if any), and
 /// saves what's in its tmux servers on it, for after a crash.  Tells
 /// `report` the facts as soon as they're in, and a warning if reading the
-/// RAM's total, EDAC or the kind of VM, or saving, fails.
+/// where the RAM goes, EDAC or the kind of VM, or saving, fails.
 fn check_machine(ssh: &Ssh, machine: &Machine, report: &impl Fn(Update)) -> Outcome {
     let mut session = Session::open(ssh, &machine.target(), OPEN_TIMEOUT)?;
     let mut facts = preflight::gather(&mut session, &machine.hostname)?;
     // Which aren't worth losing the facts over, as they don't keep the machine from rebooting
     let warn = |what: &str, error: &anyhow::Error| report(Update::Warning(format!("couldn't read {what} on {}: {error:#}", machine.hostname)));
-    facts.mem_total_bytes = facts::mem_total_bytes(&mut session).inspect_err(|error| warn("/proc/meminfo's MemTotal", error)).ok();
+    facts.ram = ram::read(&mut session).inspect_err(|error| warn("where the RAM goes", error)).ok();
     facts.edac = edac::read(&mut session).inspect_err(|error| warn("what EDAC says about the RAM", error)).ok();
     facts.virtualization = facts::virtualization(&mut session).inspect_err(|error| warn("what systemd-detect-virt says", error)).ok();
     let blockers = preflight::blockers(machine, &facts);
@@ -125,10 +126,10 @@ fn check_all(machines: &[&Machine], mut update: impl FnMut(Option<(usize, Update
     });
 }
 
-const HEADER: [&str; 17] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "OTHER", "NET", "LOAD", "ROOT", "SMART", "RAM", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
+const HEADER: [&str; 17] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "OTHER", "NET", "LOAD", "ROOT", "SMART", "RAM (GiB)", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
 
 /// The headers centered over their columns; the rest are flush left.
-const CENTERED: [&str; 3] = ["NET", "OTHER", "RAM"];
+const CENTERED: [&str; 3] = ["NET", "OTHER", "RAM (GiB)"];
 
 /// Short names for the reasons in `facts` not to reboot that don't have a
 /// column of their own: boot, then btrfs, processes, inhibitors and jobs, as
@@ -239,8 +240,8 @@ fn tmux_cell(machine: &Machine, facts: &Facts) -> Cell {
 }
 
 /// The table row about `machine`: the facts that decide whether to reboot
-/// it, red where they block a reboot, its total usable RAM (see
-/// [`facts::mem_total_bytes`]; "?" if that couldn't be read), whether the
+/// it, red where they block a reboot, where its RAM goes (`ram`, which is
+/// its cell from [`ram_cells`]), whether the
 /// RAM uses ECC (see [`ecc_cell`]), whether a nixos-rebuild would change it
 /// ("ok" if not, "stale" if so, "?" if that couldn't be evaluated, or
 /// nothing if it wasn't checked), why it needs a reboot (if it does),
@@ -253,7 +254,7 @@ fn tmux_cell(machine: &Machine, facts: &Facts) -> Cell {
 /// until the evaluation ends.  If `progress` says that
 /// `machine` couldn't be checked, the row has only the hostname and "error",
 /// in yellow.
-fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZone) -> Vec<Cell> {
+fn table_row(machine: &Machine, progress: &Progress, ram: Cell, spinner: char, zone: &TimeZone) -> Vec<Cell> {
     let short_row = |okay: Cell| {
         let mut row = vec![Plain.cell(machine.hostname.clone()), okay];
         row.resize(HEADER.len(), Plain.cell(""));
@@ -288,7 +289,7 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
         number(preflight::load_over_limit(machine, facts), format!("{:.2}", facts.load_average_1min)),
         number(preflight::root_full(machine, facts), format!("{}%", facts.root_used_percent)),
         smart_cell(facts),
-        Plain.cell(facts.mem_total_bytes.map_or("?".to_string(), human::gibibytes)).aligned(Right),
+        ram,
         ecc_cell(facts.edac.as_ref(), machine.ecc, in_vm),
         rebuild,
         list(Plain, reboot_reasons.iter().map(String::as_str).collect()),
@@ -298,12 +299,33 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
     ]
 }
 
+/// The RAM (GiB) cell of each machine, given where each one's RAM goes
+/// (`None` if that wasn't read): the installed RAM, and what the integrated
+/// GPU, the firmware and Linux each keep of it (see [`Ram`]), like
+/// "64 - 1 - 0.4 - 1.2", which leaves 61.4 GiB to use.  Each of the four
+/// numbers lines up with the same number in the other cells, as if it had a
+/// column of its own.  "?" for a machine whose RAM wasn't read.
+fn ram_cells(rams: &[Option<&Ram>]) -> Vec<Cell> {
+    let read: Vec<&Ram> = rams.iter().copied().flatten().collect();
+    let column = |part: fn(&Ram) -> u64| human::gibibytes_column(&read.iter().map(|&ram| part(ram)).collect::<Vec<_>>());
+    let columns = [column(|ram| ram.installed_bytes), column(|ram| ram.gfx_bytes), column(|ram| ram.firmware_bytes), column(|ram| ram.kernel_bytes)];
+    let mut splits = (0..read.len()).map(|row| columns.each_ref().map(|column| column[row].as_str()).join(" - "));
+    rams.iter().map(|ram| Plain.cell(if ram.is_some() { splits.next().expect("a split for each RAM that was read") } else { "?".to_string() })).collect()
+}
+
 /// A table with a row per machine, checked as far as its [`Progress`]
 /// says (see [`table_row`] for `spinner`), styled if `color`, with times in
 /// `zone`.
 fn table(checks: &[(&Machine, Progress)], spinner: char, color: bool, zone: &TimeZone) -> String {
+    let rams: Vec<Option<&Ram>> = checks
+        .iter()
+        .map(|(_, progress)| match progress {
+            Progress::Finishing(facts, _) | Progress::Done(Ok((facts, ..))) => facts.ram.as_ref(),
+            Progress::Gathering | Progress::Done(Err(_)) => None,
+        })
+        .collect();
     let mut rows = vec![Vec::from(HEADER.map(|title| Bold.cell(title).aligned(if CENTERED.contains(&title) { Center } else { Left })))];
-    rows.extend(checks.iter().map(|(machine, progress)| table_row(machine, progress, spinner, zone)));
+    rows.extend(checks.iter().zip(ram_cells(&rams)).map(|((machine, progress), ram)| table_row(machine, progress, ram, spinner, zone)));
     human::table(&rows, color).join("\n") + "\n"
 }
 
@@ -487,8 +509,8 @@ mod tests {
         facts.network_bytes_per_sec = 12_500_000.0;
         facts.load_average_1min = 12.5;
         facts.root_used_percent = 98;
-        // Less than in the other rows, to show that RAM totals align right
-        facts.mem_total_bytes = Some(8_011_484 * 1024);
+        // Other widths than in the other rows, to show that the numbers line up
+        facts.ram = Some(Ram { installed_bytes: 8 << 30, gfx_bytes: 512 << 20, firmware_bytes: 40_000 << 10, kernel_bytes: 200_000 << 10, usable_bytes: 7_624_320 << 10 });
         let crawl = Inhibitor {
             what: "shutdown".into(),
             who: "crawl".into(),
@@ -533,14 +555,14 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
-            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                       NET      LOAD   ROOT  SMART    RAM     ECC        REBUILD  REBOOT                      KERNEL         BUILT        BOOTED\n\
-             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs  12.50 MB/s  12.50   98%  sda     7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → .55  ?            09-30T08:27\n\
-             two      yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ok                                   6.18.54        09-25T14:35  09-30T08:27\n\
+            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                       NET      LOAD   ROOT  SMART       RAM (GiB)        ECC        REBUILD  REBOOT                      KERNEL         BUILT        BOOTED\n\
+             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs  12.50 MB/s  12.50   98%  sda     8 - 0.5 - 0   - 0.2  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → .55  ?            09-30T08:27\n\
+             two      yes                                                                                                  1.00 kB/s   0.50   45%  ok     64 - 1   - 0.4 - 1.2  yes        ok                                   6.18.54        09-25T14:35  09-30T08:27\n\
              three    error\n\
-             four     yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ?                                    6.18.54        09-25T14:35  09-30T08:27\n\
-             five     yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  host                                            6.18.54        09-25T14:35  09-30T08:27\n"
+             four     yes                                                                                                  1.00 kB/s   0.50   45%  ok     64 - 1   - 0.4 - 1.2  yes        ?                                    6.18.54        09-25T14:35  09-30T08:27\n\
+             five     yes                                                                                                  1.00 kB/s   0.50   45%  ok     64 - 1   - 0.4 - 1.2  host                                            6.18.54        09-25T14:35  09-30T08:27\n"
         );
-        let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
+        let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, Plain.cell(""), '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
         assert_eq!(styles(&checks[0]), [Plain, Red, Red, Red, Red, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
         assert_eq!(styles(&checks[1]), [Plain, Green, Plain, Plain, Plain, Plain, Green, Green, Green, Green, Plain, Green, Green, Plain, Plain, Plain, Plain]);
         assert_eq!(styles(&checks[2])[..2], [Plain, Yellow]);
@@ -583,14 +605,14 @@ mod tests {
         let checks = [
             (&machines[0], Progress::Gathering),
             (&machines[1], Progress::Finishing(idle_facts(), vec![])),
-            (&machines[2], Progress::Finishing(Facts { mem_total_bytes: None, ..idle_facts() }, vec![])),
+            (&machines[2], Progress::Finishing(Facts { ram: None, ..idle_facts() }, vec![])),
         ];
         assert_eq!(
             table(&checks, '⠙', false, &TimeZone::UTC),
-            "MACHINE  OKAY  SCRUB  NIX  TMUX  OTHER     NET     LOAD  ROOT  SMART    RAM     ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
+            "MACHINE  OKAY  SCRUB  NIX  TMUX  OTHER     NET     LOAD  ROOT  SMART      RAM (GiB)       ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
              one      ⠙\n\
-             two      yes                            1.00 kB/s  0.50   45%  ok     61.4 GiB  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
-             three    yes                            1.00 kB/s  0.50   45%  ok            ?  yes                   6.18.54  09-25T14:35  09-30T08:27\n"
+             two      yes                            1.00 kB/s  0.50   45%  ok     64 - 1 - 0.4 - 1.2  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
+             three    yes                            1.00 kB/s  0.50   45%  ok     ?                   yes                   6.18.54  09-25T14:35  09-30T08:27\n"
         );
     }
 
@@ -722,7 +744,7 @@ mod tests {
             let mut facts = idle_facts();
             facts.edac = Some(Edac::default());
             facts.virtualization = virtualization.map(String::from);
-            let row = table_row(&machine, &Progress::Done(Ok((facts, vec![], None))), '⠋', &TimeZone::UTC);
+            let row = table_row(&machine, &Progress::Done(Ok((facts, vec![], None))), Plain.cell(""), '⠋', &TimeZone::UTC);
             let column = HEADER.iter().position(|&title| title == "ECC").unwrap();
             row[column].spans[0].1.clone()
         };
@@ -771,7 +793,7 @@ mod tests {
         assert_eq!(report["facts"]["systems"]["default_kernel"], "6.18.55");
         assert_eq!(report["facts"]["systems"]["running_kernel_built_at"], Value::Null);
         assert_eq!(report["facts"]["booted_at"], "2026-09-30T08:27:56Z");
-        assert_eq!(report["facts"]["mem_total_bytes"], 8_011_484u64 * 1024);
+        assert_eq!(report["facts"]["ram"], json!({"installed_bytes": 8u64 << 30, "gfx_bytes": 512 << 20, "firmware_bytes": 40_000 << 10, "kernel_bytes": 200_000 << 10, "usable_bytes": 7_624_320u64 << 10}));
         assert_eq!(report["facts"]["edac"], json!({"dimm_modes": ["SECDED", "SECDED"], "corrected_errors": 3, "uncorrected_errors": 1}));
         assert_eq!(report["facts"]["virtualization"], "none");
         let report = json(&Err(anyhow!("no route to host")));

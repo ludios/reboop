@@ -7,6 +7,7 @@ use crate::edac::Edac;
 use crate::facts::{self, Inhibitor, Job, Systems};
 use crate::human;
 use crate::processes::{self, Activity, Process};
+use crate::ram::Ram;
 use crate::smart::{self, Disk, Smart};
 use crate::ssh::Session;
 use crate::tmux::{self, Server};
@@ -78,10 +79,10 @@ pub struct Facts {
     /// The whole disks beneath the btrfs filesystems and what SMART says
     /// about them, or `None` if the machine has no smartctl.
     pub disks: Option<Vec<DiskFacts>>,
-    /// The total usable RAM in bytes, as from [`facts::mem_total_bytes`],
-    /// which [`gather`] leaves to its caller (`None`), as it doesn't keep the
+    /// Where the installed RAM goes, as from [`crate::ram::read`], which
+    /// [`gather`] leaves to its caller (`None`), as it doesn't keep the
     /// machine from rebooting.
-    pub mem_total_bytes: Option<u64>,
+    pub ram: Option<Ram>,
     /// What the kernel's EDAC drivers say about the RAM, as from
     /// [`crate::edac::read`], which [`gather`] leaves to its caller (`None`),
     /// as it doesn't keep the machine from rebooting.
@@ -149,7 +150,7 @@ pub fn gather(session: &mut Session, hostname: &str) -> Result<Facts> {
         lasting_jobs,
         btrfs,
         disks,
-        mem_total_bytes: None,
+        ram: None,
         edac: None,
         virtualization: None,
     })
@@ -341,7 +342,7 @@ pub(crate) fn idle_facts() -> Facts {
             disk: Disk { path: "/dev/sda".into(), model: Some("QEMU HARDDISK".into()), serial: Some("QM00001".into()) },
             smart: Smart::Read { passed: Some(true), warnings: BTreeMap::new(), incomplete: None },
         }]),
-        mem_total_bytes: Some(64404612 * 1024),
+        ram: Some(Ram { installed_bytes: 64 << 30, gfx_bytes: 1 << 30, firmware_bytes: 373_628 << 10, kernel_bytes: 1252 << 20, usable_bytes: 64_404_612 << 10 }),
         edac: Some(Edac { dimm_modes: vec!["SECDED".into(), "SECDED".into()], corrected_errors: 0, uncorrected_errors: 0 }),
         virtualization: Some("none".into()),
     }

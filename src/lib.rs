@@ -16,6 +16,7 @@ pub mod passwords;
 pub mod preflight;
 pub mod printer;
 pub mod processes;
+pub mod ram;
 pub mod reboot;
 pub mod resume;
 pub mod smart;

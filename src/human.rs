@@ -26,10 +26,18 @@ pub fn bytes(bytes: u64) -> String {
     if bytes < 1000 { format!("{bytes} B") } else { kilobytes_or_more(bytes as f64) }
 }
 
-/// Formats a byte count in GiB (2^30 bytes, as RAM is counted) with one
-/// decimal, e.g. "61.4 GiB".
-pub fn gibibytes(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+/// Formats each of `bytes` in GiB (2^30 bytes, as RAM is counted), rounded
+/// to one decimal (a half rounds up), and without the decimal where it's 0:
+/// e.g. "61.4", "64", and "0" for less than 0.05 GiB.  Pads each with spaces
+/// so that all are as wide as each other and their decimal points line up,
+/// as in a column: e.g. "64  " over " 0.5".
+pub fn gibibytes_column(bytes: &[u64]) -> Vec<String> {
+    let tenths = |bytes: u64| (u128::from(bytes) * 10 + (1 << 29)) >> 30;
+    let whole = |bytes: u64| (tenths(bytes) / 10).to_string();
+    let decimal = |bytes: u64| if tenths(bytes) % 10 == 0 { String::new() } else { format!(".{}", tenths(bytes) % 10) };
+    let whole_width   = bytes.iter().map(|&bytes| whole(bytes).len()).max().unwrap_or(0);
+    let decimal_width = bytes.iter().map(|&bytes| decimal(bytes).len()).max().unwrap_or(0);
+    bytes.iter().map(|&bytes| format!("{:>whole_width$}{:<decimal_width$}", whole(bytes), decimal(bytes))).collect()
 }
 
 /// Formats a rate in bytes per second, in kB/s or more so that every rate
@@ -218,8 +226,12 @@ mod tests {
         assert_eq!(bytes(u64::MAX), "18.45 EB");
         assert_eq!(rate(524.0), "0.52 kB/s");
         assert_eq!(rate(0.0), "0.00 kB/s");
-        assert_eq!(gibibytes(64404612 * 1024), "61.4 GiB");
-        assert_eq!(gibibytes(512 << 20), "0.5 GiB");
+        assert_eq!(gibibytes_column(&[64404612 << 10, 512 << 20, 256 << 30]), [" 61.4", "  0.5", "256  "]);
+        // 0.05 GiB is 53687091.2 bytes
+        assert_eq!(gibibytes_column(&[53_687_091, 53_687_092, 1 << 30, 0]), ["0  ", "0.1", "1  ", "0  "]);
+        assert_eq!(gibibytes_column(&[1 << 30, 64 << 30]), [" 1", "64"]);
+        assert_eq!(gibibytes_column(&[(1 << 30) - 1, u64::MAX]), ["          1", "17179869184"]);
+        assert_eq!(gibibytes_column(&[]), Vec::<String>::new());
         assert_eq!(seconds(5), "5s");
         assert_eq!(seconds(210), "3m 30s");
         assert_eq!(seconds(3723), "1h 2m 3s");
