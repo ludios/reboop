@@ -219,6 +219,16 @@ fn resolve(defaults: &Defaults, line: MachineLine, home: &Path) -> Result<Machin
     Ok(machine)
 }
 
+/// `error`, from parsing a line of machines.jsonl, with its position as
+/// only a column, because serde_json's "line 1" would read as the file's
+/// first line.
+fn at_column(error: serde_json::Error) -> anyhow::Error {
+    let position = format!(" at line {} column {}", error.line(), error.column());
+    let message = error.to_string();
+    let Some(message) = message.strip_suffix(&position) else { return error.into() };
+    anyhow!("{message} at column {}", error.column())
+}
+
 /// Parses the contents of defaults.json (if any) and machines.jsonl.  `home`
 /// is the user's home directory, for expanding "~/".
 pub fn parse(defaults: Option<&str>, machines: &str, home: &Path) -> Result<Vec<Machine>> {
@@ -233,7 +243,7 @@ pub fn parse(defaults: Option<&str>, machines: &str, home: &Path) -> Result<Vec<
             continue;
         }
         let context = || format!("on line {} of machines.jsonl", index + 1);
-        let line: MachineLine = serde_json::from_str(line).with_context(context)?;
+        let line: MachineLine = serde_json::from_str(line).map_err(at_column).with_context(context)?;
         let machine = resolve(&defaults, line, home).with_context(context)?;
         ensure!(hostnames.insert(machine.hostname.clone()), "{} is configured twice", machine.hostname);
         result.push(machine);
@@ -376,6 +386,8 @@ mod tests {
         assert!(line(r#"{"hostname": "one", "ipv4": "10.0.0.1", "stop_services": ["postgres*"]}"#).is_err());
         assert!(line(r#"{"hostname": "one", "ipv4": "10.0.0.1", "stop_services": ["postgresql", "container@db.service"]}"#).is_ok());
         assert!(line(r#"{"hostname": "one", "ipv4": "10.0.0.1", "tmux": "maybe"}"#).is_err());
+        let error = line("{\"hostname\": \"one\", \"ipv4\": \"10.0.0.1\"}\n{\"hostname\": \"two\"").unwrap_err();
+        assert_eq!(format!("{error:#}"), "on line 2 of machines.jsonl: EOF while parsing an object at column 18");
         let error = line(r#"{"hostname": "one", "ipv4": "10.0.0.1", "resumable_commands": ["("]}"#).unwrap_err();
         assert!(format!("{error:#}").contains(r#""(" in resumable_commands isn't a regular expression"#), "{error:#}");
         assert!(line("{\"hostname\": \"one\", \"ipv4\": \"10.0.0.1\"}\n{\"hostname\": \"one\", \"ipv4\": \"10.0.0.2\"}").is_err());
