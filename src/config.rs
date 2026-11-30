@@ -38,13 +38,12 @@ pub enum TmuxPolicy {
     Resume,
 }
 
-/// What a machine's RAM is, as its `ecc` setting says, for where EDAC can't
-/// tell whether the RAM uses ECC.
+/// What a machine's `ecc` setting says about the RAM that the machine runs
+/// on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Ecc {
-    /// If the machine is a VM: its host's RAM uses ECC, which EDAC inside a
-    /// VM can't tell.
+    /// If the machine is a VM: its host's RAM uses ECC.
     Host,
     /// The machine's RAM doesn't use ECC.
     No,
@@ -72,8 +71,9 @@ pub struct Machine {
     /// system, by evaluating its configuration (see
     /// [`crate::facts::rebuild`]), which can take a few GB of its RAM.
     pub check_rebuild: bool,
-    /// What `reboop check` shows about ECC where EDAC can't tell, if
-    /// anything.
+    /// What the machine's `ecc` setting says about the RAM that it runs on,
+    /// if it has one.  Only machines.jsonl can give it, as it's about the
+    /// machine's own hardware.
     pub ecc: Option<Ecc>,
     /// The SSH key whose signature protects the machine's LUKS password: see
     /// [`crate::passwords::master_key`].
@@ -99,7 +99,8 @@ impl Machine {
     }
 }
 
-/// defaults.json
+/// defaults.json, which has the settings of a [`MachineLine`] except
+/// hostname, ipv4 and ecc.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Defaults {
@@ -111,7 +112,6 @@ struct Defaults {
     max_load_average_1min: Option<f64>,
     root_full_percent: Option<u8>,
     check_rebuild: Option<bool>,
-    ecc: Option<Ecc>,
     luks_signing_key: Option<String>,
     stop_services: Option<Vec<String>>,
     tmux: Option<TmuxPolicy>,
@@ -186,7 +186,7 @@ fn resolve(defaults: &Defaults, line: MachineLine, home: &Path) -> Result<Machin
             .ok_or_else(|| missing("max_load_average_1min"))?,
         root_full_percent: line.root_full_percent.or(defaults.root_full_percent).unwrap_or(DEFAULT_ROOT_FULL_PERCENT),
         check_rebuild: line.check_rebuild.or(defaults.check_rebuild).unwrap_or(DEFAULT_CHECK_REBUILD),
-        ecc: line.ecc.or(defaults.ecc),
+        ecc: line.ecc,
         luks_signing_key: expand_home(
             line.luks_signing_key.as_deref().or(defaults.luks_signing_key.as_deref()).unwrap_or(DEFAULT_LUKS_SIGNING_KEY),
             home,
@@ -306,7 +306,6 @@ mod tests {
         "max_load_average_1min": 2,
         "root_full_percent": 95,
         "check_rebuild": false,
-        "ecc": "host",
         "luks_signing_key": "~/keys/all.pub",
         "stop_services": ["postgresql"],
         "tmux": "resume",
@@ -333,7 +332,7 @@ mod tests {
                 max_load_average_1min: 2.0,
                 root_full_percent: 95,
                 check_rebuild: false,
-                ecc: Some(Ecc::Host),
+                ecc: None,
                 luks_signing_key: "/home/user/keys/all.pub".into(),
                 stop_services: vec!["postgresql".into()],
                 tmux: TmuxPolicy::Resume,
@@ -386,6 +385,9 @@ mod tests {
         assert!(line(r#"{"hostname": "one", "ipv4": "10.0.0.1", "stop_services": ["postgres*"]}"#).is_err());
         assert!(line(r#"{"hostname": "one", "ipv4": "10.0.0.1", "stop_services": ["postgresql", "container@db.service"]}"#).is_ok());
         assert!(line(r#"{"hostname": "one", "ipv4": "10.0.0.1", "tmux": "maybe"}"#).is_err());
+        assert!(line(r#"{"hostname": "one", "ipv4": "10.0.0.1", "ecc": "yes"}"#).is_err());
+        let ecc_default = parse(Some(r#"{"ecc": "no"}"#), r#"{"hostname": "one", "ipv4": "10.0.0.1"}"#, Path::new(HOME));
+        assert!(format!("{:#}", ecc_default.unwrap_err()).contains("unknown field `ecc`"));
         let error = line("{\"hostname\": \"one\", \"ipv4\": \"10.0.0.1\"}\n{\"hostname\": \"two\"").unwrap_err();
         assert_eq!(format!("{error:#}"), "on line 2 of machines.jsonl: EOF while parsing an object at column 18");
         let error = line(r#"{"hostname": "one", "ipv4": "10.0.0.1", "resumable_commands": ["("]}"#).unwrap_err();

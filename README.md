@@ -131,7 +131,7 @@ reboop records a clean scrub as the modification time of `/var/lib/reboop/last-c
 - **Install**: `cargo install --locked --path .` in this repository.
 - **Machines and limits**: in `~/.config/reboop/` (or `$XDG_CONFIG_HOME/reboop/`). [doc/spec.md](doc/spec.md#configuration-file) has examples.
   - `defaults.json` (JSON5) has the settings for every machine.
-  - `machines.jsonl` has a JSON object per line: a machine's `hostname` (the name that the machine calls itself, or a longer name that starts with that name and a dot), its `ipv4`, and any settings that replace the defaults. (`resumable_commands` are added to the defaults' instead.)
+  - `machines.jsonl` has a JSON object per line: a machine's `hostname` (the name that the machine calls itself, or a longer name that starts with that name and a dot), its `ipv4`, its `ecc` if it has one (which only machines.jsonl can set), and any settings that replace the defaults. (`resumable_commands` are added to the defaults' instead.)
   - `ssh_port`, `initrd_ssh_port`, `scrub_mounts`, `max_network_transfer_bytes_per_sec` and `max_load_average_1min` have no built-in default, so each must be set in one of the two files. `ssh_port` and `initrd_ssh_port` must differ.
 - **SSH**: reboop logs in to the machine as root with your `ssh` program, without prompting (`BatchMode=yes`), and never accepts a new host key, whatever your ssh config says. known_hosts must already have these keys, normally under `ipv4` (or `[ipv4]:port` for a port other than 22):
   - the machine's, at its `ssh_port`;

@@ -40,7 +40,6 @@ use that master key with XChaCha20-Poly1305 to encrypt / decrypt files storing L
     "max_load_average_1min": 2,
     "root_full_percent": 97,
     "check_rebuild": true,
-    "ecc": "no",
     "luks_signing_key": "~/.ssh/id_ed25519.pub",
     "stop_services": ["postgresql"],
     "tmux": "resume",
@@ -56,9 +55,10 @@ use that master key with XChaCha20-Poly1305 to encrypt / decrypt files storing L
 {"hostname": "three", "ipv4": "...", "max_network_transfer_bytes_per_sec": 1000000, "max_load_average_1min": 2}
 {"hostname": "four", "ipv4": "...", "tmux": "block", "resumable_commands": ["htop"]}
 {"hostname": "five", "ipv4": "...", "ecc": "host"}
+{"hostname": "six", "ipv4": "...", "ecc": "no"}
 ```
 
-A machine's settings replace the defaults, except `resumable_commands`, which are added to the defaults'. Each is a regular expression (in the syntax of Rust's regex crate: no look-around or backreferences) that has to match a whole command line (so `yt-dlp .*`, not `yt-dlp`; `(?s)` lets `.` match line breaks). A pane that tmux started with a command rather than a shell is matched as tmux shows the command, quoted for tmux's own parser: `"sleep 600"`, with the quotes, for `tmux new-window 'sleep 600'`. `tmux` is `block` (any tmux server keeps the machine from going down) unless set to `resume` (see Tmux below). `ecc` is unset unless set to `host` or `no` (see Preflight).
+A machine's settings replace the defaults, except `resumable_commands`, which are added to the defaults'. Each is a regular expression (in the syntax of Rust's regex crate: no look-around or backreferences) that has to match a whole command line (so `yt-dlp .*`, not `yt-dlp`; `(?s)` lets `.` match line breaks). A pane that tmux started with a command rather than a shell is matched as tmux shows the command, quoted for tmux's own parser: `"sleep 600"`, with the quotes, for `tmux new-window 'sleep 600'`. `tmux` is `block` (any tmux server keeps the machine from going down) unless set to `resume` (see Tmux below). `ecc`, which only machines.jsonl can set, is unset unless set to `host` or `no` (see Preflight).
 
 ## Preflight
 
