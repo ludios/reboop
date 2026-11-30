@@ -40,6 +40,7 @@ use that master key with XChaCha20-Poly1305 to encrypt / decrypt files storing L
     "max_load_average_1min": 2,
     "root_full_percent": 97,
     "check_rebuild": true,
+    "ecc_host": false,
     "luks_signing_key": "~/.ssh/id_ed25519.pub",
     "stop_services": ["postgresql"],
     "tmux": "resume",
