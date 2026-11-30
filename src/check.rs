@@ -457,9 +457,9 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
-    /// The outcome of checking [`test_machine`] while it has something wrong
-    /// for each column and each of the other reasons, ECC has found errors,
-    /// and a nixos-rebuild would change it.
+    /// The outcome of checking [`test_machine`] while each column that can
+    /// block a reboot has something that does, as do most of the reasons in
+    /// OTHER, ECC has found errors, and a nixos-rebuild would change it.
     fn blocked_outcome() -> Outcome {
         let mut facts = idle_facts();
         facts.systems.default_kernel = "6.18.55".into();
@@ -467,9 +467,14 @@ mod tests {
         facts.systems.default_parts.systemd = "/nix/store/bbb-systemd-260.5".into();
         facts.systems.running_kernel_built_at = None;
         facts.btrfs[0].exclusive_operation = "balance".into();
+        facts.btrfs[0].scrub.state = ScrubState::Running;
+        facts.btrfs[0].scrub.seconds_left = Some(210);
+        facts.btrfs[0].scrub.scrubbed_bytes = 500_000;
         facts.btrfs[0].devices[0].missing = true;
         facts.disks.as_mut().unwrap()[0].smart = Smart::Read { passed: Some(false), warnings: BTreeMap::from([("Reallocated_Sector_Ct".into(), 5)]), incomplete: None };
         facts.tmux.push(tmux::tests::test_server());
+        let builder = Process { pid: 1238, ppid: 1, user: "nixbld1".into(), args: "bash -e /nix/store/abc-default-builder.sh".into() };
+        facts.busy_processes.insert(Activity::Nix, vec![builder]);
         let switch = Process { pid: 1236, ppid: 1, user: "root".into(), args: "/run/current-system/bin/switch-to-configuration boot".into() };
         facts.busy_processes.insert(Activity::SwitchToConfiguration, vec![switch]);
         let rsync = Process { pid: 1237, ppid: 1, user: "root".into(), args: "rsync -a /data /backup".into() };
@@ -526,26 +531,29 @@ mod tests {
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
             "MACHINE  OKAY   SCRUB  NIX  TMUX                                   OTHER                                       NET      LOAD   ROOT  SMART    RAM     ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
-             one      no                    1  btrfs balance,btrfs device trouble,switch,copy,cryptsetup,inhibitor,jobs  12.50 MB/s  12.50   98%  sda     7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
+             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,copy,cryptsetup,inhibitor,jobs  12.50 MB/s  12.50   98%  sda     7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
              two      yes                                                                                                 1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
              three    error\n\
              four     yes                                                                                                 1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
              five     yes                                                                                                 1.00 kB/s   0.50   45%  ok     61.4 GiB  host                                            6.18.54            09-25T14:35  09-30T08:27\n"
         );
         let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
-        assert_eq!(styles(&checks[0]), [Plain, Red, Plain, Plain, Red, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
+        assert_eq!(styles(&checks[0]), [Plain, Red, Red, Red, Red, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
         assert_eq!(styles(&checks[1]), [Plain, Green, Plain, Plain, Plain, Plain, Green, Green, Green, Green, Plain, Green, Green, Plain, Plain, Plain, Plain]);
         assert_eq!(styles(&checks[2])[..2], [Plain, Yellow]);
-        assert_eq!(styles(&checks[3])[12], Plain);
+        let rebuild = HEADER.iter().position(|&title| title == "REBUILD").unwrap();
+        assert_eq!(styles(&checks[3])[rebuild], Plain);
         assert!(CENTERED.iter().all(|title| HEADER.contains(title)), "a centered header isn't in HEADER");
 
         let outcomes: Vec<_> = checks.into_iter().map(|(machine, progress)| (machine, progress.into_outcome())).collect();
         assert_eq!(
             details(&outcomes),
             "\n\
+             one: btrfs on /: scrub has 3m 30s left, 500.00 kB of 1.00 MB (50.00%) scrubbed at 100.00 kB/s, no errors found\n\
              one: btrfs on /: balance\n\
              one: btrfs on /: device 1 is missing\n\
              one: smart on /dev/sda (QEMU HARDDISK, serial QM00001): overall health FAILED, Reallocated_Sector_Ct=5\n\
+             one: nix: pid 1238 (nixbld1): bash -e /nix/store/abc-default-builder.sh\n\
              one: switch-to-configuration: pid 1236 (root): /run/current-system/bin/switch-to-configuration boot\n\
              one: copy: pid 1237 (root): rsync -a /data /backup\n\
              one: cryptsetup: pid 1235 (root): cryptsetup reencrypt /dev/sda2\n\
@@ -735,8 +743,8 @@ mod tests {
         assert_eq!(report["reboot_reasons"], json!(["new kernel", "rebuilt systemd"]));
         assert_eq!(report["rebuild"], json!({"state": "stale", "toplevel": "/nix/store/ccc-nixos-system-one-26.05", "nix_path": "nixpkgs=/var/nixpkgs"}));
         assert_eq!(report["facts"]["systems"]["default_parts"]["kernel"], "/nix/store/bbb-linux-6.18.55");
-        assert_eq!(report["blockers"][0], "btrfs on /: balance");
-        assert_eq!(report["blockers"].as_array().unwrap().len(), 12);
+        assert_eq!(report["blockers"][1], "btrfs on /: balance");
+        assert_eq!(report["blockers"].as_array().unwrap().len(), 14);
         assert_eq!(report["facts"]["disks"][0]["smart"], json!({"passed": false, "warnings": {"Reallocated_Sector_Ct": 5}, "incomplete": null}));
         assert_eq!(report["facts"]["disks"][0]["serial"], "QM00001");
         assert_eq!(report["facts"]["lasting_jobs"][0]["type"], "start");
@@ -747,7 +755,7 @@ mod tests {
         assert_eq!(report["facts"]["tmux"][0]["pid"], 1234);
         assert_eq!(report["facts"]["tmux"][0]["sessions"][0]["windows"][0]["panes"][1]["running"], json!({"state": "typed", "command": "rsync -a /data/ /backup/"}));
         assert_eq!(report["facts"]["btrfs"][0]["mountpoint"], "/");
-        assert_eq!(report["facts"]["btrfs"][0]["scrub"]["state"], "finished");
+        assert_eq!(report["facts"]["btrfs"][0]["scrub"]["state"], "running");
         assert_eq!(report["facts"]["systems"]["default_kernel"], "6.18.55");
         assert_eq!(report["facts"]["systems"]["running_kernel_built_at"], Value::Null);
         assert_eq!(report["facts"]["booted_at"], "2026-09-30T08:27:56Z");
