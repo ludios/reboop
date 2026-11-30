@@ -73,18 +73,22 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 /// Shows a version's change from `old` to `new` (versions like "6.18.64")
-/// as "`old` → `new`", but with `new` shortened: its longest start that
-/// ends in a dot, and that `old` starts with too, is cut off except for
-/// that dot, as in "6.18.64 → .65".  Returns `old` alone if `new` is the
-/// same.
+/// as "`old` → `new`".  Where both have the same number of dot-separated
+/// parts and the first parts are the same, `new` is shortened to a dot and
+/// its parts from the first that differs, as in "6.18.64 → .65" or
+/// "6.1.0 → .18.0", which replace as many of `old`'s last parts.  Returns
+/// `old` alone if `new` is the same.
 pub fn version_change(old: &str, new: &str) -> String {
     if old == new {
         return old.to_string();
     }
-    let same = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
-    // The dot is ASCII, so `new` can be cut right before it.
-    let changed = new.as_bytes()[..same].iter().rposition(|&byte| byte == b'.').map_or(new, |dot| &new[dot..]);
-    format!("{old} → {changed}")
+    let old_parts: Vec<&str> = old.split('.').collect();
+    let new_parts: Vec<&str> = new.split('.').collect();
+    let same = old_parts.iter().zip(&new_parts).take_while(|(a, b)| a == b).count();
+    if same == 0 || old_parts.len() != new_parts.len() {
+        return format!("{old} → {new}");
+    }
+    format!("{old} → .{}", new_parts[same..].join("."))
 }
 
 /// How text looks on a terminal.
@@ -227,9 +231,14 @@ mod tests {
         assert_eq!(version_change("6.18.64", "6.18.6"), "6.18.64 → .6");
         assert_eq!(version_change("6.1.0", "6.18.0"), "6.1.0 → .18.0");
         assert_eq!(version_change("6.18.64", "6.18.64-rt"), "6.18.64 → .64-rt");
-        // The ".18" stays, or else ".1" would seem to replace the "18".
-        assert_eq!(version_change("6.18", "6.18.1"), "6.18 → .18.1");
+        assert_eq!(version_change("6.18.64-lab.1", "6.18.64-lab.65"), "6.18.64-lab.1 → .65");
         assert_eq!(version_change("6.18.64", "7.0.1"), "6.18.64 → 7.0.1");
+        // Where the number of parts changes, a shortened `new` would seem
+        // to replace other parts, as ".1" would seem to replace the "18" or
+        // ".65" the "1".
+        assert_eq!(version_change("6.18", "6.18.1"), "6.18 → 6.18.1");
+        assert_eq!(version_change("6.18.64", "6.18"), "6.18.64 → 6.18");
+        assert_eq!(version_change("6.18.64-lab.1", "6.18.65"), "6.18.64-lab.1 → 6.18.65");
     }
 
     #[test]

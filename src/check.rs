@@ -244,8 +244,9 @@ fn tmux_cell(machine: &Machine, facts: &Facts) -> Cell {
 /// RAM uses ECC (see [`ecc_cell`]), whether a nixos-rebuild would change it
 /// ("ok" if not, "stale" if so, "?" if that couldn't be evaluated, or
 /// nothing if it wasn't checked), why it needs a reboot (if it does),
-/// the kernel it runs (and the one it would boot, if different), and when
-/// that kernel was built and booted, in `zone`.  Where `progress` says the
+/// the kernel it runs (and the system profile's kernel, if different,
+/// shortened as in [`human::version_change`]), and when the running kernel
+/// was built and booted, in `zone`.  Where `progress` says the
 /// check isn't done, `spinner` stands in for what's yet to come: in the
 /// OKAY cell of a row with only the hostname before the facts are in, and
 /// after that, if `machine`'s check_rebuild is on, in the REBUILD cell
