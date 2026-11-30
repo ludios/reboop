@@ -52,6 +52,21 @@ pub fn load_average_1min(session: &mut Session) -> Result<f64> {
     first.parse().with_context(|| format!("unexpected /proc/loadavg {loadavg:?}"))
 }
 
+/// Parses /proc/meminfo's "MemTotal: KIBIBYTES kB" line, returning bytes.
+fn parse_mem_total(line: &str) -> Result<u64> {
+    let context = || format!("unexpected MemTotal line {line:?}");
+    let rest = line.strip_prefix("MemTotal:").with_context(context)?;
+    let kibibytes: u64 = rest.trim().strip_suffix(" kB").with_context(context)?.parse().with_context(context)?;
+    kibibytes.checked_mul(1024).with_context(context)
+}
+
+/// The total usable RAM in bytes: /proc/meminfo's MemTotal, which is the
+/// installed RAM less what the firmware keeps for itself and what Linux sets
+/// aside while booting, such as the space for the kernel's code.
+pub fn mem_total_bytes(session: &mut Session) -> Result<u64> {
+    parse_mem_total(&session.run_ok("grep '^MemTotal:' /proc/meminfo", QUICK)?)
+}
+
 /// What `systemd-detect-virt --vm` says, given its exit `status` and what
 /// it printed (`stdout`): in a VM, the hypervisor's name, with status 0;
 /// otherwise "none", with status 1.  `None` if it says anything else.
@@ -799,6 +814,16 @@ mod tests {
         assert_eq!(serde_json::to_value(failed).unwrap(), serde_json::json!({"state": "failed", "error": "NIX_PATH is empty", "nix_path": ""}));
         let unknown = Rebuild::Failed { error: "the session broke".into(), nix_path: None };
         assert_eq!(serde_json::to_value(unknown).unwrap(), serde_json::json!({"state": "failed", "error": "the session broke", "nix_path": null}));
+    }
+
+    #[test]
+    fn parses_mem_total() {
+        assert_eq!(parse_mem_total("MemTotal:       64404612 kB\n").unwrap(), 64404612 * 1024);
+        assert_eq!(parse_mem_total("MemTotal: 1 kB").unwrap(), 1024);
+        assert!(parse_mem_total("MemTotal:       64404612\n").is_err());
+        assert!(parse_mem_total("MemFree:        64404612 kB\n").is_err());
+        assert!(parse_mem_total("MemTotal:       -1 kB\n").is_err());
+        assert!(parse_mem_total(&format!("MemTotal: {} kB", u64::MAX)).is_err());
     }
 
     #[test]

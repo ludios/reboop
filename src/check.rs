@@ -43,6 +43,14 @@ enum Progress {
 }
 
 impl Progress {
+    /// The facts, if they're in.
+    fn facts(&self) -> Option<&Facts> {
+        match self {
+            Progress::Finishing(facts, _) | Progress::Done(Ok((facts, ..))) => Some(facts),
+            Progress::Gathering | Progress::Done(Err(_)) => None,
+        }
+    }
+
     /// The outcome of a check that's done.
     fn into_outcome(self) -> Outcome {
         let Progress::Done(outcome) = self else { panic!("the check isn't done") };
@@ -68,7 +76,10 @@ fn check_machine(ssh: &Ssh, machine: &Machine, report: &impl Fn(Update)) -> Outc
     let mut facts = preflight::gather(&mut session, &machine.hostname)?;
     // Which aren't worth losing the facts over, as they don't keep the machine from rebooting
     let warn = |what: &str, error: &anyhow::Error| report(Update::Warning(format!("couldn't read {what} on {}: {error:#}", machine.hostname)));
-    facts.ram = ram::read(&mut session).inspect_err(|error| warn("where the RAM goes", error)).ok();
+    facts.mem_total_bytes = facts::mem_total_bytes(&mut session).inspect_err(|error| warn("/proc/meminfo's MemTotal", error)).ok();
+    if let Some(usable) = facts.mem_total_bytes {
+        facts.ram = ram::read(&mut session, usable).inspect_err(|error| warn("where the RAM goes", error)).ok();
+    }
     facts.edac = edac::read(&mut session).inspect_err(|error| warn("what EDAC says about the RAM", error)).ok();
     facts.virtualization = facts::virtualization(&mut session).inspect_err(|error| warn("what systemd-detect-virt says", error)).ok();
     let blockers = preflight::blockers(machine, &facts);
@@ -299,33 +310,39 @@ fn table_row(machine: &Machine, progress: &Progress, ram: Cell, spinner: char, z
     ]
 }
 
-/// The RAM (GiB) cell of each machine, given where each one's RAM goes
-/// (`None` if that wasn't read): the installed RAM, and what the integrated
-/// GPU, the firmware and Linux each keep of it (see [`Ram`]), like
-/// "64 - 1 - 0.4 - 1.2", which leaves 61.4 GiB to use.  Each of the four
-/// numbers lines up with the same number in the other cells, as if it had a
-/// column of its own.  "?" for a machine whose RAM wasn't read.
-fn ram_cells(rams: &[Option<&Ram>]) -> Vec<Cell> {
-    let read: Vec<&Ram> = rams.iter().copied().flatten().collect();
-    let column = |part: fn(&Ram) -> u64| human::gibibytes_column(&read.iter().map(|&ram| part(ram)).collect::<Vec<_>>());
+/// The RAM (GiB) cell of each machine, in the order of `facts`, which has
+/// each machine's facts (`None` if they aren't in).  A cell has the
+/// installed RAM, and what the integrated GPU, the firmware and Linux each
+/// keep of it (see [`Ram`]), like "64 - 1 - 0.4 - 1.2"; the rest is the
+/// total usable RAM.  Each of the four numbers lines up with the same number
+/// in the other cells, as if it had a column of its own.  The cell of a
+/// machine whose split wasn't read is like "? = 61.4", with its total usable
+/// RAM, or "?" if that wasn't read either; without facts, it's empty.
+fn ram_cells(facts: &[Option<&Facts>]) -> Vec<Cell> {
+    let rams: Vec<&Ram> = facts.iter().filter_map(|facts| facts.and_then(|facts| facts.ram.as_ref())).collect();
+    let column = |part: fn(&Ram) -> u64| human::gibibytes_column(&rams.iter().map(|&ram| part(ram)).collect::<Vec<_>>());
     let columns = [column(|ram| ram.installed_bytes), column(|ram| ram.gfx_bytes), column(|ram| ram.firmware_bytes), column(|ram| ram.kernel_bytes)];
-    let mut splits = (0..read.len()).map(|row| columns.each_ref().map(|column| column[row].as_str()).join(" - "));
-    rams.iter().map(|ram| Plain.cell(if ram.is_some() { splits.next().expect("a split for each RAM that was read") } else { "?".to_string() })).collect()
+    let mut splits = (0..rams.len()).map(|row| columns.each_ref().map(|column| column[row].as_str()).join(" - "));
+    let mut cells = Vec::new();
+    for facts in facts {
+        let text = match facts {
+            None => String::new(),
+            Some(Facts { ram: Some(_), .. }) => splits.next().expect("a split for each RAM that was read"),
+            Some(Facts { mem_total_bytes: Some(usable), .. }) => format!("? = {}", human::gibibytes_column(&[*usable])[0]),
+            Some(_) => "?".to_string(),
+        };
+        cells.push(Plain.cell(text));
+    }
+    cells
 }
 
 /// A table with a row per machine, checked as far as its [`Progress`]
 /// says (see [`table_row`] for `spinner`), styled if `color`, with times in
 /// `zone`.
 fn table(checks: &[(&Machine, Progress)], spinner: char, color: bool, zone: &TimeZone) -> String {
-    let rams: Vec<Option<&Ram>> = checks
-        .iter()
-        .map(|(_, progress)| match progress {
-            Progress::Finishing(facts, _) | Progress::Done(Ok((facts, ..))) => facts.ram.as_ref(),
-            Progress::Gathering | Progress::Done(Err(_)) => None,
-        })
-        .collect();
+    let facts: Vec<Option<&Facts>> = checks.iter().map(|(_, progress)| progress.facts()).collect();
     let mut rows = vec![Vec::from(HEADER.map(|title| Bold.cell(title).aligned(if CENTERED.contains(&title) { Center } else { Left })))];
-    rows.extend(checks.iter().zip(ram_cells(&rams)).map(|((machine, progress), ram)| table_row(machine, progress, ram, spinner, zone)));
+    rows.extend(checks.iter().zip(ram_cells(&facts)).map(|((machine, progress), ram)| table_row(machine, progress, ram, spinner, zone)));
     human::table(&rows, color).join("\n") + "\n"
 }
 
@@ -510,7 +527,8 @@ mod tests {
         facts.load_average_1min = 12.5;
         facts.root_used_percent = 98;
         // Other widths than in the other rows, to show that the numbers line up
-        facts.ram = Some(Ram { installed_bytes: 8 << 30, gfx_bytes: 512 << 20, firmware_bytes: 40_000 << 10, kernel_bytes: 200_000 << 10, usable_bytes: 7_624_320 << 10 });
+        facts.mem_total_bytes = Some(7_624_320 << 10);
+        facts.ram = Some(Ram { installed_bytes: 8 << 30, gfx_bytes: 512 << 20, firmware_bytes: 40_000 << 10, kernel_bytes: 200_000 << 10 });
         let crawl = Inhibitor {
             what: "shutdown".into(),
             who: "crawl".into(),
@@ -601,18 +619,21 @@ mod tests {
 
     #[test]
     fn shows_checks_under_way() {
-        let machines = [test_machine(), Machine { hostname: "two".into(), ..test_machine() }, Machine { hostname: "three".into(), check_rebuild: false, ..test_machine() }];
+        let machine = |hostname: &str, check_rebuild: bool| Machine { hostname: hostname.into(), check_rebuild, ..test_machine() };
+        let machines = [machine("one", true), machine("two", true), machine("three", false), machine("four", false)];
         let checks = [
             (&machines[0], Progress::Gathering),
             (&machines[1], Progress::Finishing(idle_facts(), vec![])),
             (&machines[2], Progress::Finishing(Facts { ram: None, ..idle_facts() }, vec![])),
+            (&machines[3], Progress::Finishing(Facts { mem_total_bytes: None, ram: None, ..idle_facts() }, vec![])),
         ];
         assert_eq!(
             table(&checks, '⠙', false, &TimeZone::UTC),
             "MACHINE  OKAY  SCRUB  NIX  TMUX  OTHER     NET     LOAD  ROOT  SMART      RAM (GiB)       ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
              one      ⠙\n\
              two      yes                            1.00 kB/s  0.50   45%  ok     64 - 1 - 0.4 - 1.2  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
-             three    yes                            1.00 kB/s  0.50   45%  ok     ?                   yes                   6.18.54  09-25T14:35  09-30T08:27\n"
+             three    yes                            1.00 kB/s  0.50   45%  ok     ? = 61.4            yes                   6.18.54  09-25T14:35  09-30T08:27\n\
+             four     yes                            1.00 kB/s  0.50   45%  ok     ?                   yes                   6.18.54  09-25T14:35  09-30T08:27\n"
         );
     }
 
@@ -793,7 +814,8 @@ mod tests {
         assert_eq!(report["facts"]["systems"]["default_kernel"], "6.18.55");
         assert_eq!(report["facts"]["systems"]["running_kernel_built_at"], Value::Null);
         assert_eq!(report["facts"]["booted_at"], "2026-09-30T08:27:56Z");
-        assert_eq!(report["facts"]["ram"], json!({"installed_bytes": 8u64 << 30, "gfx_bytes": 512 << 20, "firmware_bytes": 40_000 << 10, "kernel_bytes": 200_000 << 10, "usable_bytes": 7_624_320u64 << 10}));
+        assert_eq!(report["facts"]["mem_total_bytes"], 7_624_320u64 << 10);
+        assert_eq!(report["facts"]["ram"], json!({"installed_bytes": 8u64 << 30, "gfx_bytes": 512 << 20, "firmware_bytes": 40_000 << 10, "kernel_bytes": 200_000 << 10}));
         assert_eq!(report["facts"]["edac"], json!({"dimm_modes": ["SECDED", "SECDED"], "corrected_errors": 3, "uncorrected_errors": 1}));
         assert_eq!(report["facts"]["virtualization"], "none");
         let report = json(&Err(anyhow!("no route to host")));

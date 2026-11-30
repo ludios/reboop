@@ -1,41 +1,46 @@
 //! Where a machine's installed RAM goes: what an integrated GPU, the
-//! firmware and Linux each keep of it, and what is left to use.
+//! firmware and Linux each keep of it.  The rest of it is the usable RAM.
 
 use crate::ssh::{QUICK, Session};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 
-/// A machine's installed RAM and its four parts, which add up to it.
+/// A machine's installed RAM, and what three things keep of it.  The rest
+/// of it is the total usable RAM (/proc/meminfo's MemTotal).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Ram {
     /// The sizes of the memory modules, added up, as the firmware's DMI
     /// table gives them (on a VM, the RAM that the hypervisor says it gave).
+    /// Every memory device in the table counts, so this is too much if one
+    /// of them isn't RAM, like a persistent memory module.
     pub installed_bytes: u64,
-    /// What the firmware set aside as the video memory of a GPU that has
-    /// none of its own: an AMD one built into the CPU (as amdgpu sizes its
-    /// VRAM), or an Intel one (the "Graphics Stolen Memory" in /proc/iomem).
-    /// 0 if the machine has no such GPU, or if it has an AMD one that
-    /// amdgpu isn't driving.
+    /// What the firmware set aside as the video memory of an integrated
+    /// GPU, as far as the GPU's driver tells: the VRAM of an AMD GPU built
+    /// into the CPU, as amdgpu sizes it, or the "Graphics Stolen Memory"
+    /// that i915 claims in /proc/iomem for an Intel GPU.  0 if the machine
+    /// doesn't have such a GPU, or if the driver doesn't tell, as when it
+    /// isn't loaded, or when it's i915 with a GPU from Meteor Lake on, whose
+    /// stolen memory it doesn't claim there: `firmware_bytes` then has the
+    /// video memory.
     pub gfx_bytes: u64,
-    /// What else of the installed RAM the firmware didn't hand to Linux as
-    /// RAM: e.g. what it keeps for its own code and tables.
+    /// What else of the installed RAM isn't "System RAM" in the firmware's
+    /// memory map: e.g. what the firmware keeps for its own code and tables.
     pub firmware_bytes: u64,
-    /// What Linux was handed as RAM but doesn't count in MemTotal: mostly
-    /// its record of every page (1.56% of the RAM), and its own code.
+    /// The "System RAM" in the firmware's memory map that MemTotal doesn't
+    /// count: normally, mostly Linux's record of every page (64 bytes per
+    /// 4 KiB page, which is 1.56% of the RAM) and its own code; on a VM,
+    /// also what a memory balloon holds.
     pub kernel_bytes: u64,
-    /// The total usable RAM: /proc/meminfo's MemTotal.
-    pub usable_bytes: u64,
 }
 
-/// Prints a line for each thing that [`parse`] reads: MemTotal's own line;
-/// "range START END TYPE" for each range of the memory map that the firmware
-/// gave Linux; "module BYTE..." with the first 32 bytes (in hex) of the DMI
-/// table's entry about each memory module or empty slot (type 17);
-/// "amdgpu_vram BYTES VENDOR..." for each GPU that amdgpu drives, with the
-/// vendor of each PCI function in the GPU's slot; and "stolen START END" for
-/// an Intel GPU's stolen memory.
+/// Prints a line for each thing that [`parse`] reads: "range START END TYPE"
+/// for each range of the firmware's memory map; "module BYTE..." with the
+/// first bytes (in hex, 32 at most) of the DMI table's entry about each
+/// memory module or empty slot (type 17); "amdgpu_vram BYTES VENDOR..." for
+/// each GPU that amdgpu drives, with the vendor of each PCI function in the
+/// GPU's slot; and "stolen START END" for each range that /proc/iomem calls
+/// "Graphics Stolen Memory".
 const READ: &str = r#"
-grep '^MemTotal:' /proc/meminfo || exit 1
 for dir in /sys/firmware/memmap/*; do
     # A pattern that matches nothing stays as it is.
     if [ -e "$dir/type" ]; then
@@ -60,19 +65,18 @@ done
 sed -n 's/^ *\([0-9a-f]*\)-\([0-9a-f]*\) : Graphics Stolen Memory$/stolen \1 \2/p' /proc/iomem
 "#;
 
-/// Parses /proc/meminfo's "MemTotal: KIBIBYTES kB" line, returning bytes.
-fn parse_mem_total(line: &str) -> Result<u64> {
-    let context = || format!("unexpected MemTotal line {line:?}");
-    let rest = line.strip_prefix("MemTotal:").with_context(context)?;
-    let kibibytes: u64 = rest.trim().strip_suffix(" kB").with_context(context)?.parse().with_context(context)?;
-    kibibytes.checked_mul(1024).with_context(context)
-}
-
-/// The size in bytes of the range of addresses from `start` to `end`, the
-/// last address in it, both in hex, with or without "0x" in front.
-fn range_bytes(start: &str, end: &str) -> Option<u64> {
-    let address = |text: &str| u64::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok();
-    address(end)?.checked_sub(address(start)?)?.checked_add(1)
+/// The size in bytes of a range of addresses, whose first and last address
+/// are the next two of `words`, both in hex, with or without "0x" in front.
+/// `None` if one of the two words is missing or isn't an address, if the
+/// last address is below the first, or if the size doesn't fit in a u64.
+fn range_bytes<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<u64> {
+    let mut address = || {
+        let word = words.next()?;
+        u64::from_str_radix(word.strip_prefix("0x").unwrap_or(word), 16).ok()
+    };
+    let start = address()?;
+    let end = address()?;
+    end.checked_sub(start)?.checked_add(1)
 }
 
 /// The size in bytes of the memory module that `entry` is about; 0 if it's
@@ -86,8 +90,9 @@ fn module_bytes(entry: &[u8]) -> Result<u64> {
     ensure!(fields.len() >= 0x0e, "too short to have a size");
     let size = u16::from_le_bytes([fields[0x0c], fields[0x0d]]);
     let bytes = match size {
-        0xffff => bail!("the firmware doesn't know the module's size"),
-        // A module of 32 GiB or more has its size in MiB in a later field.
+        0xffff => bail!("the DMI table doesn't give the module's size"),
+        // This value says that the size is in a later field, in MiB, as
+        // the size of a module of 32 GiB or more is.
         0x7fff => {
             let extended: [u8; 4] = fields.get(0x1c..0x20).context("too short to have an extended size")?.try_into().expect("four bytes");
             u64::from(u32::from_le_bytes(extended) & 0x7fff_ffff) << 20
@@ -104,13 +109,14 @@ fn module_bytes(entry: &[u8]) -> Result<u64> {
 const AMD_CPU_VENDOR: &str = "0x1022";
 
 /// Parses `output`, which is what [`READ`] prints, and splits the installed
-/// RAM into its parts.  Fails if a line is unexpected, if the DMI table
-/// doesn't give the size of a memory module, or if the sizes don't fit
-/// inside each other, as when RAM was added to a VM while it ran.
-fn parse(output: &str) -> Result<Ram> {
-    let mut usable = None;
+/// RAM of a machine whose MemTotal is `usable` bytes.  Fails if a line is
+/// unexpected; if the DMI table doesn't list a memory module, or doesn't
+/// give a module's size; if the firmware's memory map doesn't list any
+/// "System RAM"; or if the sizes don't fit inside each other, as they may
+/// not after RAM was added to a VM while it ran.
+fn parse(output: &str, usable: u64) -> Result<Ram> {
     let mut installed = 0u64;
-    // What the firmware handed to Linux as RAM
+    // The "System RAM" in the firmware's memory map
     let mut handed = 0u64;
     let mut gfx = 0u64;
     for line in output.lines() {
@@ -119,12 +125,8 @@ fn parse(output: &str) -> Result<Ram> {
         let (kind, rest) = line.split_once(' ').ok_or_else(|| anyhow!(context()))?;
         let mut words = rest.split(' ');
         match kind {
-            "MemTotal:" => {
-                ensure!(usable.is_none(), context());
-                usable = Some(parse_mem_total(line)?);
-            }
             "range" => {
-                let size = words.next().zip(words.next()).and_then(|(start, end)| range_bytes(start, end)).with_context(context)?;
+                let size = range_bytes(&mut words).with_context(context)?;
                 // The rest of the line is the type, which can have spaces.
                 if rest.splitn(3, ' ').nth(2).with_context(context)? == "System RAM" {
                     handed = add(handed, size)?;
@@ -144,26 +146,25 @@ fn parse(output: &str) -> Result<Ram> {
                     gfx = add(gfx, vram)?;
                 }
             }
-            "stolen" => {
-                let size = words.next().zip(words.next()).and_then(|(start, end)| range_bytes(start, end)).with_context(context)?;
-                gfx = add(gfx, size)?;
-            }
+            "stolen" => gfx = add(gfx, range_bytes(&mut words).with_context(context)?)?,
             _ => bail!(context()),
         }
     }
-    let usable = usable.context("/proc/meminfo has no MemTotal")?;
-    ensure!(installed > 0, "the DMI table (/sys/firmware/dmi/entries) doesn't list a memory module");
-    ensure!(handed > 0, "the firmware's memory map (/sys/firmware/memmap) doesn't list any RAM");
-    let kept = installed.checked_sub(handed).with_context(|| format!("the firmware's memory map lists {handed} bytes of RAM, more than the {installed} bytes installed"))?;
-    let firmware = kept.checked_sub(gfx).with_context(|| format!("the GPU has {gfx} bytes, more than the {kept} bytes of installed RAM that the firmware kept from Linux"))?;
-    let kernel = handed.checked_sub(usable).with_context(|| format!("MemTotal is {usable} bytes, more than the {handed} bytes of RAM in the firmware's memory map"))?;
-    Ok(Ram { installed_bytes: installed, gfx_bytes: gfx, firmware_bytes: firmware, kernel_bytes: kernel, usable_bytes: usable })
+    ensure!(installed > 0, "/sys/firmware/dmi/entries, where the dmi-sysfs module shows the DMI table, doesn't list a memory module");
+    ensure!(handed > 0, "/sys/firmware/memmap, the firmware's memory map, doesn't list any System RAM");
+    let kept = installed.checked_sub(handed).with_context(|| format!("the firmware's memory map lists {handed} bytes of System RAM, more than the {installed} bytes installed"))?;
+    let firmware = kept.checked_sub(gfx).with_context(|| format!("the video memory is {gfx} bytes, more than the {kept} bytes of the installed RAM that aren't System RAM in the firmware's memory map"))?;
+    let kernel = handed.checked_sub(usable).with_context(|| format!("MemTotal is {usable} bytes, more than the {handed} bytes of System RAM in the firmware's memory map"))?;
+    Ok(Ram { installed_bytes: installed, gfx_bytes: gfx, firmware_bytes: firmware, kernel_bytes: kernel })
 }
 
 /// Where the installed RAM of the machine at the other end of `session`
-/// goes.  Fails where [`parse`] does, or if something can't be read.
-pub fn read(session: &mut Session) -> Result<Ram> {
-    parse(&session.run_ok(READ, QUICK)?)
+/// goes, given its MemTotal in bytes (`usable_bytes`).  Fails if something
+/// can't be read; if the DMI table or the firmware's memory map isn't
+/// there, or doesn't list any RAM; or if the sizes don't fit inside each
+/// other.
+pub fn read(session: &mut Session, usable_bytes: u64) -> Result<Ram> {
+    parse(&session.run_ok(READ, QUICK)?, usable_bytes)
 }
 
 #[cfg(test)]
@@ -182,22 +183,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_mem_total() {
-        assert_eq!(parse_mem_total("MemTotal:       64404612 kB").unwrap(), 64404612 * 1024);
-        assert_eq!(parse_mem_total("MemTotal: 1 kB").unwrap(), 1024);
-        assert!(parse_mem_total("MemTotal:       64404612").is_err());
-        assert!(parse_mem_total("MemFree:        64404612 kB").is_err());
-        assert!(parse_mem_total("MemTotal:       -1 kB").is_err());
-        assert!(parse_mem_total(&format!("MemTotal: {} kB", u64::MAX)).is_err());
-    }
-
-    #[test]
     fn sizes_ranges() {
-        assert_eq!(range_bytes("0x0", "0x9ffff"), Some(0xa0000));
-        assert_eq!(range_bytes("9a000000", "9bffffff"), Some(32 << 20));
-        assert_eq!(range_bytes("0x0", "0xffffffffffffffff"), None);
-        assert_eq!(range_bytes("0x2", "0x1"), None);
-        assert_eq!(range_bytes("0x", "0x1"), None);
+        let size = |words: &str| range_bytes(&mut words.split(' '));
+        assert_eq!(size("0x0 0x9ffff"), Some(0xa0000));
+        assert_eq!(size("9a000000 9bffffff"), Some(32 << 20));
+        assert_eq!(size("0x0 0xffffffffffffffff"), None);
+        assert_eq!(size("0x2 0x1"), None);
+        assert_eq!(size("0x 0x1"), None);
+        assert_eq!(size("0x1"), None);
     }
 
     #[test]
@@ -227,8 +220,7 @@ mod tests {
     fn output(gpu_lines: &str) -> String {
         let module = |entry: Vec<u8>| entry.iter().map(|byte| format!(" {byte:02x}")).collect::<String>();
         format!(
-            "MemTotal:       64404640 kB\n\
-             range 0x0 0x9ffff System RAM\n\
+            "range 0x0 0x9ffff System RAM\n\
              range 0xa0000 0xfffff Reserved\n\
              range 0x100000 0x9fffffff System RAM\n\
              range 0xa0000000 0xa01fffff ACPI Non-volatile Storage\n\
@@ -241,36 +233,35 @@ mod tests {
         )
     }
 
+    /// The MemTotal, in bytes, of the machine that [`output`] is from.
+    const USABLE: u64 = 64_404_640 << 10;
+
     #[test]
     fn splits_the_installed_ram() {
         let handed = 0xa0000 + 0x9ff0_0000 + 0xf_1dd8_0000u64;
-        let usable = 64404640 * 1024;
-        let ram = parse(&output("amdgpu_vram 1073741824 0x1002 0x1002 0x1022 0x1022\n")).unwrap();
-        assert_eq!(
-            ram,
-            Ram { installed_bytes: 64 << 30, gfx_bytes: 1 << 30, firmware_bytes: (64 << 30) - handed - (1 << 30), kernel_bytes: handed - usable, usable_bytes: usable }
-        );
-        assert_eq!(ram.gfx_bytes + ram.firmware_bytes + ram.kernel_bytes + ram.usable_bytes, ram.installed_bytes);
+        let ram = parse(&output("amdgpu_vram 1073741824 0x1002 0x1002 0x1022 0x1022\n"), USABLE).unwrap();
+        assert_eq!(ram, Ram { installed_bytes: 64 << 30, gfx_bytes: 1 << 30, firmware_bytes: (64 << 30) - handed - (1 << 30), kernel_bytes: handed - USABLE });
         // A graphics card's VRAM isn't a part of the RAM.
-        assert_eq!(parse(&output("amdgpu_vram 17163091968 0x1002 0x1002\n")).unwrap().gfx_bytes, 0);
-        assert_eq!(parse(&output("stolen 9a000000 9bffffff\n")).unwrap().gfx_bytes, 32 << 20);
-        assert_eq!(parse(&output("")).unwrap().gfx_bytes, 0);
+        assert_eq!(parse(&output("amdgpu_vram 17163091968 0x1002 0x1002\n"), USABLE).unwrap().gfx_bytes, 0);
+        // Between the System RAM below 4 GiB and the next range
+        let stolen = parse(&output("stolen a0200000 a21fffff\n"), USABLE).unwrap();
+        assert_eq!(stolen, Ram { gfx_bytes: 32 << 20, firmware_bytes: ram.firmware_bytes + (1 << 30) - (32 << 20), ..ram });
+        assert_eq!(parse(&output(""), USABLE).unwrap().gfx_bytes, 0);
     }
 
     #[test]
     fn rejects_what_doesnt_fit() {
-        let error = |output: &str| format!("{:#}", parse(output).unwrap_err());
-        assert!(error(&output("amdgpu_vram 2147483648 0x1002 0x1022\n")).starts_with("the GPU has 2147483648 bytes, more than"));
-        assert!(error(&output("range 0x2000000000 0x2fffffffff System RAM\n")).starts_with("the firmware's memory map lists"));
-        assert!(error(&output("").replace("64404640", "66100000")).starts_with("MemTotal is"));
-        assert!(error(&output("").replace("module", "nodule")).starts_with("unexpected line \"nodule"));
-        assert!(error("MemTotal: 1 kB\nrange 0x0 0xfff System RAM\n").starts_with("the DMI table"));
-        assert!(error(&output("").replace("System RAM", "Reserved")).starts_with("the firmware's memory map (/sys/firmware/memmap) doesn't list any RAM"));
-        assert!(error(&output("").replacen("MemTotal:", "MemFree:", 1)).starts_with("unexpected line"));
-        assert!(error(&output("MemTotal: 1 kB\n")).starts_with("unexpected line"));
-        assert!(error(&output("amdgpu_vram\n")).starts_with("unexpected line"));
-        assert!(error(&output("stolen 9a000000\n")).starts_with("unexpected line"));
-        assert!(error(&output("range 0x0 0xfff\n")).starts_with("unexpected line"));
-        assert!(error(&output("module 11 zz\n")).starts_with("unexpected line"));
+        let error = |output: &str, usable: u64| format!("{:#}", parse(output, usable).unwrap_err());
+        assert!(error(&output("amdgpu_vram 2147483648 0x1002 0x1022\n"), USABLE).starts_with("the video memory is 2147483648 bytes, more than"));
+        assert!(error(&output("range 0x2000000000 0x2fffffffff System RAM\n"), USABLE).starts_with("the firmware's memory map lists"));
+        assert!(error(&output(""), 64 << 30).starts_with("MemTotal is"));
+        assert!(error(&output("").replace("module", "nodule"), USABLE).starts_with("unexpected line \"nodule"));
+        assert!(error("range 0x0 0xfff System RAM\n", 1024).starts_with("/sys/firmware/dmi/entries,"));
+        assert!(error(&output("").replace("System RAM", "Reserved"), USABLE).starts_with("/sys/firmware/memmap,"));
+        assert!(error(&output("MemTotal: 1 kB\n"), USABLE).starts_with("unexpected line"));
+        assert!(error(&output("amdgpu_vram\n"), USABLE).starts_with("unexpected line"));
+        assert!(error(&output("stolen 9a000000\n"), USABLE).starts_with("unexpected line"));
+        assert!(error(&output("range 0x0 0xfff\n"), USABLE).starts_with("unexpected line"));
+        assert!(error(&output("module 11 zz\n"), USABLE).starts_with("unexpected line"));
     }
 }

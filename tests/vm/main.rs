@@ -22,8 +22,8 @@ use reboop::facts::{self, Rebuild};
 use reboop::initrd::{self, UnlockError};
 use reboop::preflight;
 use reboop::printer::Printer;
-use reboop::ram;
 use reboop::processes::{self, Activity};
+use reboop::ram;
 use reboop::reboot::{self, Down, Stopped};
 use reboop::resume::{self, Capture, Purpose};
 use reboop::smart::Smart;
@@ -165,13 +165,14 @@ fn identity_and_systems(vm: &Vm) -> Result<()> {
 
     let load = facts::load_average_1min(&mut session)?;
     assert!((0.0..100.0).contains(&load), "{load}");
-    // The VM's 2048 MiB (see harness::start_qemu), of which the firmware and
-    // Linux each keep some, and no GPU does
-    let ram = ram::read(&mut session)?;
+    // Somewhat less than the VM's 2048 MiB (see harness::start_qemu), as the
+    // firmware and Linux each keep some of it, and a GPU doesn't
+    let mem_total = facts::mem_total_bytes(&mut session)?;
+    assert!((1536 << 20..2048 << 20).contains(&mem_total), "{mem_total}");
+    let ram = ram::read(&mut session, mem_total)?;
     assert_eq!(ram.installed_bytes, 2048 << 20, "{ram:?}");
     assert_eq!(ram.gfx_bytes, 0, "{ram:?}");
     assert!(ram.firmware_bytes < 64 << 20 && (16 << 20..512 << 20).contains(&ram.kernel_bytes), "{ram:?}");
-    assert_eq!(ram.gfx_bytes + ram.firmware_bytes + ram.kernel_bytes + ram.usable_bytes, ram.installed_bytes, "{ram:?}");
     // qemu's q35 machine has no memory controller that EDAC knows.
     assert_eq!(edac::read(&mut session)?, Edac::default());
     assert_eq!(facts::virtualization(&mut session)?, "kvm");
