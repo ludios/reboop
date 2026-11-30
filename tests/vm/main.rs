@@ -345,7 +345,7 @@ fn vm_machine(vm: &Vm) -> Machine {
         max_load_average_1min: 100.0,
         root_full_percent: 97,
         check_rebuild: true,
-        ecc_host: false,
+        ecc: None,
         luks_signing_key: "/nonexistent".into(),
         stop_services: vec!["reboop-test-sleep.service".into(), "reboop-test-nonexistent.service".into()],
         tmux: TmuxPolicy::Block,

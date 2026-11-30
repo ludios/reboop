@@ -38,6 +38,18 @@ pub enum TmuxPolicy {
     Resume,
 }
 
+/// What a machine's RAM is, as its `ecc` setting says, for where EDAC can't
+/// tell whether the RAM uses ECC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ecc {
+    /// If the machine is a VM: its host's RAM uses ECC, which EDAC inside a
+    /// VM can't tell.
+    Host,
+    /// The machine's RAM doesn't use ECC.
+    No,
+}
+
 /// A machine and all its settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Machine {
@@ -60,9 +72,9 @@ pub struct Machine {
     /// system, by evaluating its configuration (see
     /// [`crate::facts::rebuild`]), which can take a few GB of its RAM.
     pub check_rebuild: bool,
-    /// If the machine is a VM: whether its host's RAM uses ECC, which
-    /// `reboop check` shows, as EDAC inside a VM can't tell.
-    pub ecc_host: bool,
+    /// What `reboop check` shows about ECC where EDAC can't tell, if
+    /// anything.
+    pub ecc: Option<Ecc>,
     /// The SSH key whose signature protects the machine's LUKS password: see
     /// [`crate::passwords::master_key`].
     pub luks_signing_key: PathBuf,
@@ -99,7 +111,7 @@ struct Defaults {
     max_load_average_1min: Option<f64>,
     root_full_percent: Option<u8>,
     check_rebuild: Option<bool>,
-    ecc_host: Option<bool>,
+    ecc: Option<Ecc>,
     luks_signing_key: Option<String>,
     stop_services: Option<Vec<String>>,
     tmux: Option<TmuxPolicy>,
@@ -121,7 +133,7 @@ struct MachineLine {
     max_load_average_1min: Option<f64>,
     root_full_percent: Option<u8>,
     check_rebuild: Option<bool>,
-    ecc_host: Option<bool>,
+    ecc: Option<Ecc>,
     luks_signing_key: Option<String>,
     stop_services: Option<Vec<String>>,
     tmux: Option<TmuxPolicy>,
@@ -174,7 +186,7 @@ fn resolve(defaults: &Defaults, line: MachineLine, home: &Path) -> Result<Machin
             .ok_or_else(|| missing("max_load_average_1min"))?,
         root_full_percent: line.root_full_percent.or(defaults.root_full_percent).unwrap_or(DEFAULT_ROOT_FULL_PERCENT),
         check_rebuild: line.check_rebuild.or(defaults.check_rebuild).unwrap_or(DEFAULT_CHECK_REBUILD),
-        ecc_host: line.ecc_host.or(defaults.ecc_host).unwrap_or_default(),
+        ecc: line.ecc.or(defaults.ecc),
         luks_signing_key: expand_home(
             line.luks_signing_key.as_deref().or(defaults.luks_signing_key.as_deref()).unwrap_or(DEFAULT_LUKS_SIGNING_KEY),
             home,
@@ -284,7 +296,7 @@ mod tests {
         "max_load_average_1min": 2,
         "root_full_percent": 95,
         "check_rebuild": false,
-        "ecc_host": true,
+        "ecc": "host",
         "luks_signing_key": "~/keys/all.pub",
         "stop_services": ["postgresql"],
         "tmux": "resume",
@@ -296,7 +308,7 @@ mod tests {
     #[test]
     fn machines_override_defaults() {
         let machines = "{\"hostname\": \"one\", \"ipv4\": \"10.0.0.1\", \"ssh_port\": 2222}\n\n\
-                        {\"hostname\": \"two\", \"ipv4\": \"10.0.0.2\", \"scrub_mounts\": [\"/\", \"/small\"], \"scrub_every_days\": 0, \"luks_signing_key\": \"/keys/two.pub\", \"stop_services\": [], \"check_rebuild\": true, \"ecc_host\": false, \"tmux\": \"block\", \"resumable_commands\": [\"htop\"]}\n";
+                        {\"hostname\": \"two\", \"ipv4\": \"10.0.0.2\", \"scrub_mounts\": [\"/\", \"/small\"], \"scrub_every_days\": 0, \"luks_signing_key\": \"/keys/two.pub\", \"stop_services\": [], \"check_rebuild\": true, \"ecc\": \"no\", \"tmux\": \"block\", \"resumable_commands\": [\"htop\"]}\n";
         let machines = parse(Some(DEFAULTS), machines, Path::new(HOME)).unwrap();
         assert_eq!(
             machines[0],
@@ -311,7 +323,7 @@ mod tests {
                 max_load_average_1min: 2.0,
                 root_full_percent: 95,
                 check_rebuild: false,
-                ecc_host: true,
+                ecc: Some(Ecc::Host),
                 luks_signing_key: "/home/user/keys/all.pub".into(),
                 stop_services: vec!["postgresql".into()],
                 tmux: TmuxPolicy::Resume,
@@ -327,7 +339,7 @@ mod tests {
         assert_eq!(machines[1].luks_signing_key, Path::new("/keys/two.pub"));
         assert_eq!(machines[1].stop_services, Vec::<String>::new());
         assert!(machines[1].check_rebuild);
-        assert!(!machines[1].ecc_host);
+        assert_eq!(machines[1].ecc, Some(Ecc::No));
         assert_eq!(machines[1].target(), Target { name: "two".into(), address: "10.0.0.2".into(), port: 22 });
         assert_eq!(find(&machines, "two").unwrap(), &machines[1]);
         assert!(find(&machines, "three").is_err());
@@ -342,7 +354,7 @@ mod tests {
         assert_eq!(machines[0].root_full_percent, 97);
         assert_eq!(machines[0].scrub_every_days, 14);
         assert!(machines[0].check_rebuild);
-        assert!(!machines[0].ecc_host);
+        assert_eq!(machines[0].ecc, None);
         assert_eq!(machines[0].tmux, TmuxPolicy::Block);
         assert_eq!(machines[0].resumable_commands, patterns(&[]));
     }

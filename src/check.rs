@@ -2,7 +2,7 @@
 //! and the facts behind the answers.
 
 use crate::btrfs::{Device, ScrubState};
-use crate::config::{self, Machine, TmuxPolicy};
+use crate::config::{self, Ecc, Machine, TmuxPolicy};
 use crate::edac::{self, Edac};
 use crate::facts::{self, Inhibitor, Rebuild};
 use crate::human::{self, Align::{Center, Left, Right}, Cell, Style, Style::{Bold, Green, Plain, Red, Yellow}};
@@ -180,13 +180,14 @@ fn smart_cell(facts: &Facts) -> Cell {
 
 /// The ECC cell: "?" if what EDAC says (`edac`) couldn't be read; if the
 /// memory controllers counted errors, how many, in yellow (e.g. "1 UE,3
-/// CE": uncorrected and corrected); otherwise "host", in green, if
-/// `on_ecc_host` (the machine is a VM, and its ecc_host setting says that
-/// its host's RAM uses ECC); otherwise whether the RAM uses ECC: "yes",
-/// in green, "no", in yellow, "?" if the EDAC driver doesn't say, or
-/// nothing if no DIMM has a mode, as when no EDAC memory controller is
+/// CE": uncorrected and corrected); otherwise "host", in green, if the
+/// machine's ecc `setting` is [`Ecc::Host`] and `in_vm` (the machine is a
+/// VM); otherwise whether the RAM uses ECC: "yes", in green, or "no", in
+/// yellow, as EDAC says, or "no" if EDAC doesn't say and `setting` is
+/// [`Ecc::No`]; otherwise "?" if the EDAC driver doesn't say, or nothing
+/// if no DIMM has a mode, as when no EDAC memory controller is
 /// registered.
-fn ecc_cell(edac: Option<&Edac>, on_ecc_host: bool) -> Cell {
+fn ecc_cell(edac: Option<&Edac>, setting: Option<Ecc>, in_vm: bool) -> Cell {
     let Some(edac) = edac else { return Plain.cell("?") };
     let mut errors = Vec::new();
     if edac.uncorrected_errors > 0 {
@@ -198,12 +199,13 @@ fn ecc_cell(edac: Option<&Edac>, on_ecc_host: bool) -> Cell {
     if !errors.is_empty() {
         return Yellow.cell(errors.join(","));
     }
-    if on_ecc_host {
+    if setting == Some(Ecc::Host) && in_vm {
         return Green.cell("host");
     }
     match edac.ecc() {
         Some(true) => Green.cell("yes"),
         Some(false) => Yellow.cell("no"),
+        None if setting == Some(Ecc::No) => Yellow.cell("no"),
         None if edac.dimm_modes.is_empty() => Plain.cell(""),
         None => Plain.cell("?"),
     }
@@ -286,7 +288,7 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
         smart_cell(facts),
         list(Red, other_reasons(facts).iter().map(String::as_str).collect()),
         Plain.cell(facts.mem_total_bytes.map_or("?".to_string(), human::gibibytes)).aligned(Right),
-        ecc_cell(facts.edac.as_ref(), machine.ecc_host && in_vm),
+        ecc_cell(facts.edac.as_ref(), machine.ecc, in_vm),
         rebuild,
         list(Plain, reboot_reasons.iter().map(String::as_str).collect()),
         Plain.cell(kernel),
@@ -507,7 +509,7 @@ mod tests {
     #[test]
     fn tables() {
         let named = |hostname: &str| Machine { hostname: hostname.into(), ..test_machine() };
-        let machines = [test_machine(), named("two"), named("three"), named("four"), Machine { ecc_host: true, ..named("five") }];
+        let machines = [test_machine(), named("two"), named("three"), named("four"), Machine { ecc: Some(Ecc::Host), ..named("five") }];
         let fresh = Rebuild::Fresh { toplevel: idle_facts().systems.default, nix_path: "nixpkgs=/var/nixpkgs".into() };
         let error = "error:\n       … while evaluating the attribute 'config'\n\n       error: attribute 'boot' missing\n       at /etc/nixos/configuration.nix:3:5:";
         let failed = Rebuild::Failed { error: error.into(), nix_path: Some("nixpkgs=/var/nixpkgs".into()) };
@@ -637,7 +639,7 @@ mod tests {
     #[test]
     fn shows_ecc_in_one_cell() {
         let cell = |edac: &Edac| {
-            let cell = ecc_cell(Some(edac), false);
+            let cell = ecc_cell(Some(edac), None, false);
             (cell.spans[0].0, cell.spans[0].1.clone())
         };
         let mut edac = idle_facts().edac.unwrap();
@@ -655,14 +657,14 @@ mod tests {
         assert_eq!(cell(&Edac::default()), (Plain, "".into()));
         // A memory controller with no DIMM's mode, but with counts
         assert_eq!(cell(&Edac { corrected_errors: 1, ..Edac::default() }), (Yellow, "1 CE".into()));
-        let unread = ecc_cell(None, false);
+        let unread = ecc_cell(None, None, false);
         assert_eq!((unread.spans[0].0, unread.spans[0].1.as_str()), (Plain, "?"));
     }
 
     #[test]
     fn shows_ecc_of_host() {
         let cell = |edac: Option<&Edac>| {
-            let cell = ecc_cell(edac, true);
+            let cell = ecc_cell(edac, Some(Ecc::Host), true);
             (cell.spans[0].0, cell.spans[0].1.clone())
         };
         assert_eq!(cell(Some(&Edac::default())), (Green, "host".into()));
@@ -677,9 +679,24 @@ mod tests {
     }
 
     #[test]
-    fn shows_host_only_on_a_vm_with_ecc_host() {
-        let ecc = |ecc_host: bool, virtualization: Option<&str>| {
-            let machine = Machine { ecc_host, ..test_machine() };
+    fn shows_no_where_edac_doesnt_say() {
+        let cell = |edac: &Edac| {
+            let cell = ecc_cell(Some(edac), Some(Ecc::No), false);
+            (cell.spans[0].0, cell.spans[0].1.clone())
+        };
+        assert_eq!(cell(&Edac::default()), (Yellow, "no".into()));
+        assert_eq!(cell(&Edac { dimm_modes: vec!["Unknown".into()], ..Edac::default() }), (Yellow, "no".into()));
+        // What EDAC does say wins.
+        assert_eq!(cell(&idle_facts().edac.unwrap()), (Green, "yes".into()));
+        assert_eq!(cell(&Edac { corrected_errors: 1, ..Edac::default() }), (Yellow, "1 CE".into()));
+        let unread = ecc_cell(None, Some(Ecc::No), false);
+        assert_eq!((unread.spans[0].0, unread.spans[0].1.as_str()), (Plain, "?"));
+    }
+
+    #[test]
+    fn shows_host_only_on_a_vm() {
+        let ecc = |setting: Option<Ecc>, virtualization: Option<&str>| {
+            let machine = Machine { ecc: setting, ..test_machine() };
             let mut facts = idle_facts();
             facts.edac = Some(Edac::default());
             facts.virtualization = virtualization.map(String::from);
@@ -687,10 +704,12 @@ mod tests {
             let column = HEADER.iter().position(|&title| title == "ECC").unwrap();
             row[column].spans[0].1.clone()
         };
-        assert_eq!(ecc(true, Some("kvm")), "host");
-        assert_eq!(ecc(true, Some("none")), "");
-        assert_eq!(ecc(true, None), "");
-        assert_eq!(ecc(false, Some("kvm")), "");
+        assert_eq!(ecc(Some(Ecc::Host), Some("kvm")), "host");
+        assert_eq!(ecc(Some(Ecc::Host), Some("none")), "");
+        assert_eq!(ecc(Some(Ecc::Host), None), "");
+        assert_eq!(ecc(None, Some("kvm")), "");
+        assert_eq!(ecc(Some(Ecc::No), Some("kvm")), "no");
+        assert_eq!(ecc(Some(Ecc::No), Some("none")), "no");
     }
 
     #[test]
