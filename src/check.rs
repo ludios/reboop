@@ -132,8 +132,9 @@ const CENTERED: [&str; 3] = ["NET", "OTHER", "RAM"];
 
 /// Short names for the reasons in `facts` not to reboot that don't have a
 /// column of their own: boot, then btrfs, processes, inhibitors and jobs, as
-/// in [`preflight::blockers`].  Copies go by the names of their programs
-/// (see [`processes::copy_program`]), each name once.
+/// in [`preflight::blockers`].  The processes that are an [`Activity::Copy`]
+/// go by the names of their programs (see [`processes::copy_program`]), each
+/// name once, in alphabetical order.
 fn other_reasons(facts: &Facts) -> Vec<String> {
     let mut reasons = Vec::new();
     if !preflight::boot_problems(facts).is_empty() {
