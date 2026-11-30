@@ -125,7 +125,7 @@ fn check_all(machines: &[&Machine], mut update: impl FnMut(Option<(usize, Update
     });
 }
 
-const HEADER: [&str; 17] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "NET", "LOAD", "ROOT", "SMART", "OTHER", "RAM", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
+const HEADER: [&str; 17] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "OTHER", "NET", "LOAD", "ROOT", "SMART", "RAM", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
 
 /// The headers centered over their columns; the rest are flush left.
 const CENTERED: [&str; 3] = ["NET", "OTHER", "RAM"];
@@ -280,11 +280,11 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
         list(Red, scrubbing.collect()),
         count(Activity::Nix),
         tmux_cell(machine, facts),
+        list(Red, other_reasons(facts).iter().map(String::as_str).collect()),
         number(preflight::network_over_limit(machine, facts), human::rate(facts.network_bytes_per_sec)),
         number(preflight::load_over_limit(machine, facts), format!("{:.2}", facts.load_average_1min)),
         number(preflight::root_full(machine, facts), format!("{}%", facts.root_used_percent)),
         smart_cell(facts),
-        list(Red, other_reasons(facts).iter().map(String::as_str).collect()),
         Plain.cell(facts.mem_total_bytes.map_or("?".to_string(), human::gibibytes)).aligned(Right),
         ecc_cell(facts.edac.as_ref(), machine.ecc, in_vm),
         rebuild,
@@ -525,16 +525,16 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
-            "MACHINE  OKAY   SCRUB  NIX  TMUX     NET      LOAD   ROOT  SMART                                   OTHER                                      RAM     ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
-             one      no                    1  12.50 MB/s  12.50   98%  sda    btrfs balance,btrfs device trouble,switch,copy,cryptsetup,inhibitor,jobs   7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
-             two      yes                       1.00 kB/s   0.50   45%  ok                                                                               61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
+            "MACHINE  OKAY   SCRUB  NIX  TMUX                                   OTHER                                       NET      LOAD   ROOT  SMART    RAM     ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
+             one      no                    1  btrfs balance,btrfs device trouble,switch,copy,cryptsetup,inhibitor,jobs  12.50 MB/s  12.50   98%  sda     7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
+             two      yes                                                                                                 1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
              three    error\n\
-             four     yes                       1.00 kB/s   0.50   45%  ok                                                                               61.4 GiB  yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
-             five     yes                       1.00 kB/s   0.50   45%  ok                                                                               61.4 GiB  host                                            6.18.54            09-25T14:35  09-30T08:27\n"
+             four     yes                                                                                                 1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
+             five     yes                                                                                                 1.00 kB/s   0.50   45%  ok     61.4 GiB  host                                            6.18.54            09-25T14:35  09-30T08:27\n"
         );
         let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
         assert_eq!(styles(&checks[0]), [Plain, Red, Plain, Plain, Red, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
-        assert_eq!(styles(&checks[1]), [Plain, Green, Plain, Plain, Plain, Green, Green, Green, Green, Plain, Plain, Green, Green, Plain, Plain, Plain, Plain]);
+        assert_eq!(styles(&checks[1]), [Plain, Green, Plain, Plain, Plain, Plain, Green, Green, Green, Green, Plain, Green, Green, Plain, Plain, Plain, Plain]);
         assert_eq!(styles(&checks[2])[..2], [Plain, Yellow]);
         assert_eq!(styles(&checks[3])[12], Plain);
         assert!(CENTERED.iter().all(|title| HEADER.contains(title)), "a centered header isn't in HEADER");
@@ -576,10 +576,10 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠙', false, &TimeZone::UTC),
-            "MACHINE  OKAY  SCRUB  NIX  TMUX     NET     LOAD  ROOT  SMART  OTHER    RAM     ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
+            "MACHINE  OKAY  SCRUB  NIX  TMUX  OTHER     NET     LOAD  ROOT  SMART    RAM     ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
              one      ⠙\n\
-             two      yes                     1.00 kB/s  0.50   45%  ok            61.4 GiB  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
-             three    yes                     1.00 kB/s  0.50   45%  ok                   ?  yes                   6.18.54  09-25T14:35  09-30T08:27\n"
+             two      yes                            1.00 kB/s  0.50   45%  ok     61.4 GiB  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
+             three    yes                            1.00 kB/s  0.50   45%  ok            ?  yes                   6.18.54  09-25T14:35  09-30T08:27\n"
         );
     }
 
