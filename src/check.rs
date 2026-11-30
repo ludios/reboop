@@ -125,10 +125,7 @@ fn check_all(machines: &[&Machine], mut update: impl FnMut(Option<(usize, Update
     });
 }
 
-/// The activities that have columns of their own.
-const ACTIVITY_COLUMNS: [Activity; 2] = [Activity::Nix, Activity::Copy];
-
-const HEADER: [&str; 18] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "COPY", "NET", "LOAD", "ROOT", "SMART", "OTHER", "RAM", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
+const HEADER: [&str; 17] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "NET", "LOAD", "ROOT", "SMART", "OTHER", "RAM", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
 
 /// The headers centered over their columns; the rest are flush left.
 const CENTERED: [&str; 3] = ["NET", "OTHER", "RAM"];
@@ -146,7 +143,8 @@ fn other_reasons(facts: &Facts) -> Vec<String> {
     if facts.btrfs.iter().flat_map(|fs| &fs.devices).any(Device::has_trouble) {
         reasons.push("btrfs device trouble".to_string());
     }
-    for activity in facts.busy_processes.keys().filter(|activity| !ACTIVITY_COLUMNS.contains(activity)) {
+    // Nix has a column of its own.
+    for activity in facts.busy_processes.keys().filter(|&&activity| activity != Activity::Nix) {
         reasons.push(match activity {
             Activity::SwitchToConfiguration => "switch".to_string(),
             _ => activity.to_string(),
@@ -282,7 +280,6 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
         list(Red, scrubbing.collect()),
         count(Activity::Nix),
         tmux_cell(machine, facts),
-        count(Activity::Copy),
         number(preflight::network_over_limit(machine, facts), human::rate(facts.network_bytes_per_sec)),
         number(preflight::load_over_limit(machine, facts), format!("{:.2}", facts.load_average_1min)),
         number(preflight::root_full(machine, facts), format!("{}%", facts.root_used_percent)),
@@ -475,6 +472,8 @@ mod tests {
         facts.tmux.push(tmux::tests::test_server());
         let switch = Process { pid: 1236, ppid: 1, user: "root".into(), args: "/run/current-system/bin/switch-to-configuration boot".into() };
         facts.busy_processes.insert(Activity::SwitchToConfiguration, vec![switch]);
+        let rsync = Process { pid: 1237, ppid: 1, user: "root".into(), args: "rsync -a /data /backup".into() };
+        facts.busy_processes.insert(Activity::Copy, vec![rsync]);
         let reencrypt = Process { pid: 1235, ppid: 1, user: "root".into(), args: "cryptsetup reencrypt /dev/sda2".into() };
         facts.busy_processes.insert(Activity::Cryptsetup, vec![reencrypt]);
         facts.network_bytes_per_sec = 12_500_000.0;
@@ -526,18 +525,18 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
-            "MACHINE  OKAY   SCRUB  NIX  TMUX  COPY     NET      LOAD   ROOT  SMART                                 OTHER                                   RAM     ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
-             one      no                    1        12.50 MB/s  12.50   98%  sda    btrfs balance,btrfs device trouble,switch,cryptsetup,inhibitor,jobs   7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
-             two      yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
+            "MACHINE  OKAY   SCRUB  NIX  TMUX     NET      LOAD   ROOT  SMART                                   OTHER                                      RAM     ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
+             one      no                    1  12.50 MB/s  12.50   98%  sda    btrfs balance,btrfs device trouble,switch,copy,cryptsetup,inhibitor,jobs   7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
+             two      yes                       1.00 kB/s   0.50   45%  ok                                                                               61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
              three    error\n\
-             four     yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
-             five     yes                             1.00 kB/s   0.50   45%  ok                                                                          61.4 GiB  host                                            6.18.54            09-25T14:35  09-30T08:27\n"
+             four     yes                       1.00 kB/s   0.50   45%  ok                                                                               61.4 GiB  yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
+             five     yes                       1.00 kB/s   0.50   45%  ok                                                                               61.4 GiB  host                                            6.18.54            09-25T14:35  09-30T08:27\n"
         );
         let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
-        assert_eq!(styles(&checks[0]), [Plain, Red, Plain, Plain, Red, Plain, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
-        assert_eq!(styles(&checks[1]), [Plain, Green, Plain, Plain, Plain, Plain, Green, Green, Green, Green, Plain, Plain, Green, Green, Plain, Plain, Plain, Plain]);
+        assert_eq!(styles(&checks[0]), [Plain, Red, Plain, Plain, Red, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
+        assert_eq!(styles(&checks[1]), [Plain, Green, Plain, Plain, Plain, Green, Green, Green, Green, Plain, Plain, Green, Green, Plain, Plain, Plain, Plain]);
         assert_eq!(styles(&checks[2])[..2], [Plain, Yellow]);
-        assert_eq!(styles(&checks[3])[13], Plain);
+        assert_eq!(styles(&checks[3])[12], Plain);
         assert!(CENTERED.iter().all(|title| HEADER.contains(title)), "a centered header isn't in HEADER");
 
         let outcomes: Vec<_> = checks.into_iter().map(|(machine, progress)| (machine, progress.into_outcome())).collect();
@@ -548,6 +547,7 @@ mod tests {
              one: btrfs on /: device 1 is missing\n\
              one: smart on /dev/sda (QEMU HARDDISK, serial QM00001): overall health FAILED, Reallocated_Sector_Ct=5\n\
              one: switch-to-configuration: pid 1236 (root): /run/current-system/bin/switch-to-configuration boot\n\
+             one: copy: pid 1237 (root): rsync -a /data /backup\n\
              one: cryptsetup: pid 1235 (root): cryptsetup reencrypt /dev/sda2\n\
              one: tmux: at's server at /tmp/tmux-1000/default has 1 session and 3 panes (tmux is \"block\")\n\
              one: inhibitor: crawl (archiving), pid 42 (at)\n\
@@ -576,10 +576,10 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠙', false, &TimeZone::UTC),
-            "MACHINE  OKAY  SCRUB  NIX  TMUX  COPY     NET     LOAD  ROOT  SMART  OTHER    RAM     ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
+            "MACHINE  OKAY  SCRUB  NIX  TMUX     NET     LOAD  ROOT  SMART  OTHER    RAM     ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
              one      ⠙\n\
-             two      yes                           1.00 kB/s  0.50   45%  ok            61.4 GiB  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
-             three    yes                           1.00 kB/s  0.50   45%  ok                   ?  yes                   6.18.54  09-25T14:35  09-30T08:27\n"
+             two      yes                     1.00 kB/s  0.50   45%  ok            61.4 GiB  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
+             three    yes                     1.00 kB/s  0.50   45%  ok                   ?  yes                   6.18.54  09-25T14:35  09-30T08:27\n"
         );
     }
 
@@ -736,7 +736,7 @@ mod tests {
         assert_eq!(report["rebuild"], json!({"state": "stale", "toplevel": "/nix/store/ccc-nixos-system-one-26.05", "nix_path": "nixpkgs=/var/nixpkgs"}));
         assert_eq!(report["facts"]["systems"]["default_parts"]["kernel"], "/nix/store/bbb-linux-6.18.55");
         assert_eq!(report["blockers"][0], "btrfs on /: balance");
-        assert_eq!(report["blockers"].as_array().unwrap().len(), 11);
+        assert_eq!(report["blockers"].as_array().unwrap().len(), 12);
         assert_eq!(report["facts"]["disks"][0]["smart"], json!({"passed": false, "warnings": {"Reallocated_Sector_Ct": 5}, "incomplete": null}));
         assert_eq!(report["facts"]["disks"][0]["serial"], "QM00001");
         assert_eq!(report["facts"]["lasting_jobs"][0]["type"], "start");
