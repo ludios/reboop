@@ -264,7 +264,7 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
     };
     let list = |style: Style, items: Vec<&str>| if items.is_empty() { Plain.cell("") } else { style.cell(items.join(",")) };
     let scrubbing = facts.btrfs.iter().filter(|fs| fs.scrub.state == ScrubState::Running).map(|fs| fs.filesystem.mountpoint.as_str());
-    let count = |activity| facts.busy_processes.get(&activity).map_or(Plain.cell(""), |processes| Red.cell(processes.len().to_string())).aligned(Right);
+    let nix = facts.busy_processes.get(&Activity::Nix).map_or(Plain.cell(""), |processes| Red.cell(processes.len().to_string())).aligned(Right);
     let number = |over_limit: bool, text: String| (if over_limit { Red } else { Green }).cell(text).aligned(Right);
     let in_vm = facts.virtualization.as_deref().is_some_and(|kind| kind != "none");
     let systems = &facts.systems;
@@ -278,7 +278,7 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
         Plain.cell(machine.hostname.clone()),
         if blockers.is_empty() { Green.cell("yes") } else { Red.cell("no") },
         list(Red, scrubbing.collect()),
-        count(Activity::Nix),
+        nix,
         tmux_cell(machine, facts),
         list(Red, other_reasons(facts).iter().map(String::as_str).collect()),
         number(preflight::network_over_limit(machine, facts), human::rate(facts.network_bytes_per_sec)),
