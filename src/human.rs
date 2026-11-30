@@ -72,6 +72,21 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
     cut
 }
 
+/// Shows a version's change from `old` to `new` (versions like "6.18.64")
+/// as "`old` → `new`", but with `new` shortened: its longest start that
+/// ends in a dot, and that `old` starts with too, is cut off except for
+/// that dot, as in "6.18.64 → .65".  Returns `old` alone if `new` is the
+/// same.
+pub fn version_change(old: &str, new: &str) -> String {
+    if old == new {
+        return old.to_string();
+    }
+    let same = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    // The dot is ASCII, so `new` can be cut right before it.
+    let changed = new.as_bytes()[..same].iter().rposition(|&byte| byte == b'.').map_or(new, |dot| &new[dot..]);
+    format!("{old} → {changed}")
+}
+
 /// How text looks on a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
@@ -207,6 +222,14 @@ mod tests {
         assert_eq!(seconds(90061), "1d 1h 1m 1s");
         assert_eq!(truncate("tmux", 4), "tmux");
         assert_eq!(truncate("tmux new", 4), "tmu…");
+        assert_eq!(version_change("6.18.64", "6.18.64"), "6.18.64");
+        assert_eq!(version_change("6.18.64", "6.18.65"), "6.18.64 → .65");
+        assert_eq!(version_change("6.18.64", "6.18.6"), "6.18.64 → .6");
+        assert_eq!(version_change("6.1.0", "6.18.0"), "6.1.0 → .18.0");
+        assert_eq!(version_change("6.18.64", "6.18.64-rt"), "6.18.64 → .64-rt");
+        // The ".18" stays, or else ".1" would seem to replace the "18".
+        assert_eq!(version_change("6.18", "6.18.1"), "6.18 → .18.1");
+        assert_eq!(version_change("6.18.64", "7.0.1"), "6.18.64 → 7.0.1");
     }
 
     #[test]

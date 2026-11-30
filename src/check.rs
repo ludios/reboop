@@ -276,11 +276,6 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
     let in_vm = facts.virtualization.as_deref().is_some_and(|kind| kind != "none");
     let systems = &facts.systems;
     let reboot_reasons = systems.reboot_reasons();
-    let kernel = if systems.default_kernel == systems.running_kernel {
-        systems.running_kernel.clone()
-    } else {
-        format!("{} → {}", systems.running_kernel, systems.default_kernel)
-    };
     vec![
         Plain.cell(machine.hostname.clone()),
         if blockers.is_empty() { Green.cell("yes") } else { Red.cell("no") },
@@ -296,7 +291,7 @@ fn table_row(machine: &Machine, progress: &Progress, spinner: char, zone: &TimeZ
         ecc_cell(facts.edac.as_ref(), machine.ecc, in_vm),
         rebuild,
         list(Plain, reboot_reasons.iter().map(String::as_str).collect()),
-        Plain.cell(kernel),
+        Plain.cell(human::version_change(&systems.running_kernel, &systems.default_kernel)),
         systems.running_kernel_built_at.map_or(Plain.cell("?"), |time| human::minute(time, zone)),
         human::minute(facts.booted_at, zone),
     ]
@@ -537,12 +532,12 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
-            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                       NET      LOAD   ROOT  SMART    RAM     ECC        REBUILD  REBOOT                      KERNEL             BUILT        BOOTED\n\
-             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs  12.50 MB/s  12.50   98%  sda     7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → 6.18.55  ?            09-30T08:27\n\
-             two      yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ok                                   6.18.54            09-25T14:35  09-30T08:27\n\
+            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                       NET      LOAD   ROOT  SMART    RAM     ECC        REBUILD  REBOOT                      KERNEL         BUILT        BOOTED\n\
+             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs  12.50 MB/s  12.50   98%  sda     7.6 GiB  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → .55  ?            09-30T08:27\n\
+             two      yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ok                                   6.18.54        09-25T14:35  09-30T08:27\n\
              three    error\n\
-             four     yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ?                                    6.18.54            09-25T14:35  09-30T08:27\n\
-             five     yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  host                                            6.18.54            09-25T14:35  09-30T08:27\n"
+             four     yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  yes        ?                                    6.18.54        09-25T14:35  09-30T08:27\n\
+             five     yes                                                                                                  1.00 kB/s   0.50   45%  ok     61.4 GiB  host                                            6.18.54        09-25T14:35  09-30T08:27\n"
         );
         let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
         assert_eq!(styles(&checks[0]), [Plain, Red, Red, Red, Red, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
