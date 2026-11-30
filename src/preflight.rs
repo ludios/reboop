@@ -46,8 +46,8 @@ pub struct DiskFacts {
 
 /// What a machine is doing that a reboot would interrupt, and what a reboot
 /// would change; and, where [`gather`]'s caller fills them in, facts about
-/// the machine's RAM, and whether it's a VM, which are no reason not to
-/// reboot.
+/// the machine's RAM, and whether it's a VM, which don't keep it from
+/// rebooting.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Facts {
     pub boot_id: String,
@@ -79,16 +79,16 @@ pub struct Facts {
     /// about them, or `None` if the machine has no smartctl.
     pub disks: Option<Vec<DiskFacts>>,
     /// The total usable RAM in bytes, as from [`facts::mem_total_bytes`],
-    /// which [`gather`] leaves to its caller (`None`), as it's no reason not
-    /// to reboot.
+    /// which [`gather`] leaves to its caller (`None`), as it doesn't keep the
+    /// machine from rebooting.
     pub mem_total_bytes: Option<u64>,
     /// What the kernel's EDAC drivers say about the RAM, as from
     /// [`crate::edac::read`], which [`gather`] leaves to its caller (`None`),
-    /// as it's no reason not to reboot.
+    /// as it doesn't keep the machine from rebooting.
     pub edac: Option<Edac>,
     /// The kind of VM that the machine is, or "none", as from
     /// [`facts::virtualization`], which [`gather`] leaves to its caller
-    /// (`None`), as it's no reason not to reboot.
+    /// (`None`), as it doesn't keep the machine from rebooting.
     pub virtualization: Option<String>,
 }
 

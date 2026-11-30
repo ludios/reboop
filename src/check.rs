@@ -65,7 +65,7 @@ enum Update {
 fn check_machine(ssh: &Ssh, machine: &Machine, report: &impl Fn(Update)) -> Outcome {
     let mut session = Session::open(ssh, &machine.target(), OPEN_TIMEOUT)?;
     let mut facts = preflight::gather(&mut session, &machine.hostname)?;
-    // Which aren't worth losing the facts over, as they're no reason not to reboot
+    // Which aren't worth losing the facts over, as they don't keep the machine from rebooting
     let warn = |what: &str, error: &anyhow::Error| report(Update::Warning(format!("couldn't read {what} on {}: {error:#}", machine.hostname)));
     facts.mem_total_bytes = facts::mem_total_bytes(&mut session).inspect_err(|error| warn("/proc/meminfo's MemTotal", error)).ok();
     facts.edac = edac::read(&mut session).inspect_err(|error| warn("what EDAC says about the RAM", error)).ok();

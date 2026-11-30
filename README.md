@@ -62,7 +62,7 @@ Why a machine needs a reboot, if it does:
 
 Whether `nixos-rebuild switch` or `boot` would change the system profile. `bounce` warns if so, but goes ahead.
 
-- reboop finds that out by evaluating the toplevel of `<nixpkgs/nixos>`, with `nixos-config` from the machine's NIX_PATH (`nix.nixPath`). If `/etc/nixos/flake.nix` exists, this evaluation fails (shown as `?`), which is no reason to refuse. A flake elsewhere isn't noticed.
+- reboop finds that out by evaluating the toplevel of `<nixpkgs/nixos>`, with `nixos-config` from the machine's NIX_PATH (`nix.nixPath`). If `/etc/nixos/flake.nix` exists, this evaluation fails (shown as `?`), which doesn't make reboop refuse. A flake elsewhere isn't noticed.
 - The evaluation builds nothing, but it downloads the sources that the configuration fetches, like a rebuild would, and it can take a GB or more of the machine's RAM.
 - `"check_rebuild": false` turns it off.
 
