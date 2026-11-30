@@ -220,9 +220,8 @@ pub fn activity(process: &Process) -> Option<Activity> {
     }
     let names = program_names(&process.args);
     let is = |name: &str| names.iter().any(|n| n == name);
-    let is_any = |programs: &[&str]| names.iter().any(|n| programs.contains(&n.as_str()));
     let btrfs = if is("btrfs") { btrfs_command(&process.args) } else { None };
-    if is_any(NIX_PROGRAMS) {
+    if names.iter().any(|n| NIX_PROGRAMS.contains(&n.as_str())) {
         Some(Activity::Nix)
     } else if is("nix-daemon") && process.args.split_whitespace().any(|arg| arg == "--stdio") {
         // Serving a remote build or copy over ssh.
