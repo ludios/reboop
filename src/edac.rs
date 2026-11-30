@@ -57,6 +57,11 @@ impl Edac {
             Some(true)
         }
     }
+
+    /// Whether the mode of some DIMM says whether it corrects errors.
+    pub fn any_mode_tells(&self) -> bool {
+        self.dimm_modes.iter().any(|mode| corrects(mode).is_some())
+    }
 }
 
 /// Prints "PATH VALUE" for each file that [`parse`] reads: each populated

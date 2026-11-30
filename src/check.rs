@@ -181,12 +181,13 @@ fn smart_cell(facts: &Facts) -> Cell {
 /// The ECC cell: "?" if what EDAC says (`edac`) couldn't be read; if the
 /// memory controllers counted errors, how many, in yellow (e.g. "1 UE,3
 /// CE": uncorrected and corrected); otherwise "host", in green, if the
-/// machine's ecc `setting` is [`Ecc::Host`] and `in_vm` (the machine is a
-/// VM); otherwise whether the RAM uses ECC: "yes", in green, or "no", in
-/// yellow, as EDAC says, or "no" if EDAC doesn't say and `setting` is
-/// [`Ecc::No`]; otherwise "?" if the EDAC driver doesn't say, or nothing
-/// if no DIMM has a mode, as when no EDAC memory controller is
-/// registered.
+/// machine's ecc `setting` is [`Ecc::Host`] and `in_vm` (systemd-detect-virt
+/// said that the machine is a VM); otherwise whether the RAM uses ECC, as
+/// [`Edac::ecc`] says: "yes", in green, or "no", in yellow.  Where that
+/// doesn't say, the cell has "no", in yellow, if `setting` is [`Ecc::No`]
+/// and EDAC doesn't say of any DIMM whether it corrects errors; otherwise
+/// nothing if EDAC didn't find any DIMM with a mode (as when Linux hasn't
+/// registered an EDAC memory controller), or else "?".
 fn ecc_cell(edac: Option<&Edac>, setting: Option<Ecc>, in_vm: bool) -> Cell {
     let Some(edac) = edac else { return Plain.cell("?") };
     let mut errors = Vec::new();
@@ -205,7 +206,7 @@ fn ecc_cell(edac: Option<&Edac>, setting: Option<Ecc>, in_vm: bool) -> Cell {
     match edac.ecc() {
         Some(true) => Green.cell("yes"),
         Some(false) => Yellow.cell("no"),
-        None if setting == Some(Ecc::No) => Yellow.cell("no"),
+        None if setting == Some(Ecc::No) && !edac.any_mode_tells() => Yellow.cell("no"),
         None if edac.dimm_modes.is_empty() => Plain.cell(""),
         None => Plain.cell("?"),
     }
@@ -686,8 +687,9 @@ mod tests {
         };
         assert_eq!(cell(&Edac::default()), (Yellow, "no".into()));
         assert_eq!(cell(&Edac { dimm_modes: vec!["Unknown".into()], ..Edac::default() }), (Yellow, "no".into()));
-        // What EDAC does say wins.
+        // What EDAC does say wins, even of only some DIMMs.
         assert_eq!(cell(&idle_facts().edac.unwrap()), (Green, "yes".into()));
+        assert_eq!(cell(&Edac { dimm_modes: vec!["SECDED".into(), "Unknown".into()], ..Edac::default() }), (Plain, "?".into()));
         assert_eq!(cell(&Edac { corrected_errors: 1, ..Edac::default() }), (Yellow, "1 CE".into()));
         let unread = ecc_cell(None, Some(Ecc::No), false);
         assert_eq!((unread.spans[0].0, unread.spans[0].1.as_str()), (Plain, "?"));
