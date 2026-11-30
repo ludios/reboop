@@ -183,8 +183,9 @@ fn smart_cell(facts: &Facts) -> Cell {
 /// CE": uncorrected and corrected); otherwise "host", in green, if
 /// `on_ecc_host` (the machine is a VM, and its ecc_host setting says that
 /// its host's RAM uses ECC); otherwise whether the RAM uses ECC: "yes",
-/// "no", "?" if the EDAC driver doesn't say, or nothing if no DIMM has a
-/// mode, as when no EDAC memory controller is registered.
+/// in green, "no", in yellow, "?" if the EDAC driver doesn't say, or
+/// nothing if no DIMM has a mode, as when no EDAC memory controller is
+/// registered.
 fn ecc_cell(edac: Option<&Edac>, on_ecc_host: bool) -> Cell {
     let Some(edac) = edac else { return Plain.cell("?") };
     let mut errors = Vec::new();
@@ -202,7 +203,7 @@ fn ecc_cell(edac: Option<&Edac>, on_ecc_host: bool) -> Cell {
     }
     match edac.ecc() {
         Some(true) => Green.cell("yes"),
-        Some(false) => Plain.cell("no"),
+        Some(false) => Yellow.cell("no"),
         None if edac.dimm_modes.is_empty() => Plain.cell(""),
         None => Plain.cell("?"),
     }
@@ -644,7 +645,7 @@ mod tests {
         edac.dimm_modes[1] = "Unknown".into();
         assert_eq!(cell(&edac), (Plain, "?".into()));
         edac.dimm_modes[0] = "None".into();
-        assert_eq!(cell(&edac), (Plain, "no".into()));
+        assert_eq!(cell(&edac), (Yellow, "no".into()));
         edac.corrected_errors = 2;
         assert_eq!(cell(&edac), (Yellow, "2 CE".into()));
         edac.uncorrected_errors = 1;
