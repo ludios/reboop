@@ -50,7 +50,7 @@ Reboots NixOS machines over SSH, carefully:
   - cryptsetup, or a disk tool (e.g. fsck, mkfs, or a partitioner);
   - a tmux server, unless the machine's `tmux` setting is `resume` and every pane is idle or resumable: see [tmux](#tmux);
   - an inhibitor lock that blocks shutdown (see `systemd-inhibit`), or a systemd job that lasts through a 5-second sample.
-- **Limits**: network traffic over `max_network_transfer_bytes_per_sec`, a 1-minute load average over `max_load_average_1min`, or a root filesystem that's `root_full_percent` (97% by default) full or more.
+- **Limits**: network traffic over `max_network_transfer_bytes_per_sec`, a 1-minute load average over `max_load_average_1min`, or a root filesystem that's `root_full_percent` (97% by default) full or more. The NET column shows that traffic in MB/s (1 MB is 1,000,000 bytes): the bytes that all interfaces but loopback received plus sent, per second, during a 5-second sample.
 
 ## What else `reboop check` shows
 
