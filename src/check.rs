@@ -138,7 +138,7 @@ fn check_all(machines: &[&Machine], mut update: impl FnMut(Option<(usize, Update
     });
 }
 
-const HEADER: [&str; 17] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "OTHER", "NET (MB/s)", "LOAD", "ROOT", "SMART", "RAM (GiB)", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
+const HEADER: [&str; 17] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "OTHER", "NET", "LOAD", "ROOT", "SMART", "RAM (GiB)", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
 
 /// The headers centered over their columns; the rest are flush left.
 const CENTERED: [&str; 2] = ["OTHER", "RAM (GiB)"];
@@ -574,12 +574,12 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
-            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                    NET (MB/s)  LOAD   ROOT  SMART       RAM (GiB)        ECC        REBUILD  REBOOT                      KERNEL         BUILT        BOOTED\n\
-             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs       12.50  12.50   98%  sda     8 - 0.5 - 0   - 0.2  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → .55  ?            09-30T08:27\n\
-             two      yes                                                                                                       0.00   0.50   45%  ok     64 - 1   - 0.4 - 1.2  yes        ok                                   6.18.54        09-25T14:35  09-30T08:27\n\
+            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                    NET    LOAD   ROOT  SMART       RAM (GiB)        ECC        REBUILD  REBOOT                      KERNEL         BUILT        BOOTED\n\
+             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs  12.50  12.50   98%  sda     8 - 0.5 - 0   - 0.2  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → .55  ?            09-30T08:27\n\
+             two      yes                                                                                                  0.00   0.50   45%  ok     64 - 1   - 0.4 - 1.2  yes        ok                                   6.18.54        09-25T14:35  09-30T08:27\n\
              three    error\n\
-             four     yes                                                                                                       0.00   0.50   45%  ok     64 - 1   - 0.4 - 1.2  yes        ?                                    6.18.54        09-25T14:35  09-30T08:27\n\
-             five     yes                                                                                                       0.00   0.50   45%  ok     64 - 1   - 0.4 - 1.2  host                                            6.18.54        09-25T14:35  09-30T08:27\n"
+             four     yes                                                                                                  0.00   0.50   45%  ok     64 - 1   - 0.4 - 1.2  yes        ?                                    6.18.54        09-25T14:35  09-30T08:27\n\
+             five     yes                                                                                                  0.00   0.50   45%  ok     64 - 1   - 0.4 - 1.2  host                                            6.18.54        09-25T14:35  09-30T08:27\n"
         );
         let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, Plain.cell(""), '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
         assert_eq!(styles(&checks[0]), [Plain, Red, Red, Red, Red, Red, Red, Red, Red, Red, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
@@ -630,11 +630,11 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠙', false, &TimeZone::UTC),
-            "MACHINE  OKAY  SCRUB  NIX  TMUX  OTHER  NET (MB/s)  LOAD  ROOT  SMART      RAM (GiB)       ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
+            "MACHINE  OKAY  SCRUB  NIX  TMUX  OTHER  NET   LOAD  ROOT  SMART      RAM (GiB)       ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
              one      ⠙\n\
-             two      yes                                  0.00  0.50   45%  ok     64 - 1 - 0.4 - 1.2  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
-             three    yes                                  0.00  0.50   45%  ok     ? = 61.4            yes                   6.18.54  09-25T14:35  09-30T08:27\n\
-             four     yes                                  0.00  0.50   45%  ok     ?                   yes                   6.18.54  09-25T14:35  09-30T08:27\n"
+             two      yes                            0.00  0.50   45%  ok     64 - 1 - 0.4 - 1.2  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
+             three    yes                            0.00  0.50   45%  ok     ? = 61.4            yes                   6.18.54  09-25T14:35  09-30T08:27\n\
+             four     yes                            0.00  0.50   45%  ok     ?                   yes                   6.18.54  09-25T14:35  09-30T08:27\n"
         );
     }
 
