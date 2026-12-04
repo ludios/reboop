@@ -1,35 +1,38 @@
-Survey of 2026-12-04, comparing reboop with machine-manager (https://ludios.org/machine-manager/), kured, needrestart, nixos-needsreboot, nixpkgs' `system.autoUpgrade.allowReboot`, Ansible's reboot module, deploy-rs and molly-guard. None of these ideas is implemented yet; the user hadn't chosen among them.
+Survey of 2026-12-04, comparing reboop with machine-manager (https://ludios.org/machine-manager/), kured, needrestart, nixos-needsreboot, nixpkgs' `system.autoUpgrade.allowReboot`, Ansible's reboot module, deploy-rs and molly-guard, then corrected by the reviews in ~/.ai-code-reviews/*/97e88a0365e2f5e2f53447e4ddfb2d6c8928a413. The user hasn't chosen among these ideas yet.
 
-## Work that reboop doesn't see
+## Verified security problem: root's tmux client obeys the user's tmux server
 
-- Anything outside tmux that isn't on a process-name list: plain SSH sessions, GNU screen, zellij, mosh, a VS Code remote server, `nohup`/`setsid` jobs, `systemd --user` services. A generic test: processes in logind `session-*.scope` cgroups (other than reboop's own session and tmux servers), and running units in `user@*.service`.
-- VM guests and containers (qemu, cloud-hypervisor, firecracker, `machinectl list`, docker/podman). Rebooting a host takes its guests down without their own checks; the `"ecc": "host"` setting suggests that the fleet has VMs. `rg -i 'qemu|nspawn|docker' src` finds only DMI/virt parsing.
+`capture_server` in src/tmux.rs runs `tmux -S SOCKET display` and `list-panes` as root against every user's server, and a restore drives servers through their sockets as root too. A server makes a command client open files for it: with `set-hook -g after-list-panes 'set-buffer -b evil DATA ; save-buffer -b evil PATH'`, strace showed the `list-panes` client itself opening PATH (relative to the client's cwd) with O_WRONLY|O_CREAT|O_TRUNC (tmux 3.8). So any local user who runs a tmux server can make `reboop check` write a file of their choice as root (e.g. /root/.ssh/authorized_keys); `load-buffer` likely reads one the same way. Likely fix: run the tmux client as the server's owner (`setpriv --reuid --regid --init-groups`), since the script already reads the owner from `stat /proc/PID`.
 
-## Whether a bad boot comes back by itself
+## Work that reboop sees only indirectly
 
-- NixOS 26.11 added `boot.loader.systemd-boot.bootCounting` (rl-2611.section.md, line ~766 in /var/nixpkgs); it also renamed entries to `nixos-<content-hash>.conf`. reboop reads `bootctl list --json` `isDefault`, so the rename doesn't matter; only test fixtures in src/boot.rs use `nixos-generation-N.conf`.
-- Boot counting only helps if a hung boot gets reset: kernel `panic=N` (xclank had `/proc/sys/kernel/panic` = 0) and a runtime hardware watchdog (xclank: `RuntimeWatchdogUSec=0`, `RebootWatchdogUSec=10min`, `/dev/watchdog0` present). Candidates for `check` to show.
+- Besides its process-name lists, reboop refuses for shutdown inhibitor locks, systemd jobs that last 5 seconds, nixbld processes, load and network traffic. It doesn't otherwise see plain SSH sessions, GNU screen, zellij, mosh, a VS Code remote server, `nohup` jobs or `systemd --user` services. Treating every process in a `session-*.scope` or `user@*.service` as work would block every machine: user managers always run dbus and the like, reboop's own login starts `user@0.service`, and tmux panes share their server's scope. So start with advisory reporting.
+- VM guests and containers: reboop doesn't look for them, except a tmux server in another network namespace (src/tmux.rs). The `"ecc": "host"` setting shows that some machines are guests; whether their hosts are in machines.jsonl is unknown. `stop_services` (e.g. libvirtd with `onShutdown`) already gives a clean shutdown where one is enough.
+- sftp-server is deliberately left off the copy list (src/processes.rs, above `COPY_PROGRAMS`): it serves sshfs mounts for as long as they're mounted.
+
+## Whether a failed boot recovers without anyone at the console
+
+- NixOS 26.11 added `boot.loader.systemd-boot.bootCounting` (nixos/doc/manual/release-notes/rl-2611.section.md in nixpkgs), and renamed entries to `nixos-<content-hash>.conf` (with a `+tries` suffix while counting). reboop finds the default by `isDefault` from `bootctl list --json`, but it shows the entry's id, which loses the generation number. Test fixtures in src/boot.rs and src/preflight.rs (`idle_facts`) use `nixos-generation-24.conf`.
+- A Codex review reproduced bootctl 262.2 reporting `isDefault` for a preferred entry with no tries left, which systemd-boot skips for an older one. With boot counting on, preflight could then approve a generation that won't boot. Unverified here.
+- `panic=N` and a runtime hardware watchdog cover only a kernel panic and a frozen kernel or PID 1. A boot stuck at the LUKS prompt (e.g. its initrd lacks networking) or in emergency mode needs a timeout that reboots, and a LUKS machine's fallback generation waits at the same prompt. Boot counting blesses an entry at boot-complete.target, so a health check (sshd reachable, say) has to be ordered before it. Read the running values with `cat /proc/sys/kernel/panic` and `systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec`; the next generation's can differ.
 
 ## Initrd lockout
 
-- reboop doesn't compare, before rebooting, the next initrd's SSH host key with known_hosts' `[ipv4]:initrd_ssh_port` entry. The key paths are in the default generation's `append-initrd-secrets` script (`cp -a /var/secrets/initrd/ssh_host_rsa_key ...` on xclank); the script copies the file at boot loader install time, so the file on disk can differ from what's in the ESP's initrd.
+reboop doesn't check, before rebooting, that ssh will accept the next initrd's host key. The default generation's `append-initrd-secrets` script names the key files on the machine. At boot loader install time, it copies them into the initrd on the ESP (systemd-boot), or into a separate `kernels/SYSTEM-secrets` file in each mirrored /boot (GRUB, install-grub.pl), so the files on disk can differ from what boots. Ask ssh itself (`ssh -G`, `ssh-keygen -F`) rather than assume `[ipv4]:port`: that form is bare `ipv4` for port 22, and HostKeyAlias or a host CA change it. The initrd's port, authorized keys and networking matter as much as its key.
 
 ## REBOOT column
 
-- src/facts.rs compares kernel, kernel modules, initrd and systemd. It doesn't compare `kernel-params` (a regular file in the toplevel: compare contents) or `firmware` (a link; noisy, since linux-firmware changes monthly). On xclank on 2026-12-04, booted and current firmware differed.
-- needrestart-style idea: processes mapping store paths outside the current system's closure (units with `restartIfChanged = false`, user sessions, tmux servers keep old glibc/openssl after a switch).
+src/facts.rs shows "new system" whenever the profile isn't the current configuration, so these gaps appear only after `nixos-rebuild switch`. It doesn't compare `kernel-params` (a regular file: compare contents, or compare /proc/cmdline with the default entry's options) or `firmware` (a link; activation already points firmware_class at the new path, so only drivers that loaded firmware earlier keep the old one). A needrestart-style test can't be "maps store paths outside the system closure": nix-shell and user profiles do that legitimately.
 
 ## Postflight
 
-- Diff before/after: mounts (`findmnt`) and running services, to catch a `nofail` mount or a by-hand service that didn't come back. reboop does this only for tmux panes' directories.
-- Previous boot's shutdown from `journalctl -b -1`: units SIGKILLed after `stop-sigterm` timed out, "Failed to unmount". Phase durations (shutdown, POST + initrd, `systemd-analyze`) could go to a local JSONL log.
-- Clock sync (`timedatectl show -p NTPSynchronized`): machine-manager probed clock offset; `scrub_every_days` uses the machine's clock.
+- `scrub()` in src/bounce.rs already fails for a `scrub_mounts` entry that isn't mounted; tmux restore checks panes' mounts. Other mounts and services that stopped without failing go unchecked. `catch` after a power cut has no "before" to diff against, so expected mounts or health checks in the config may suit better.
+- Shutdown problems: query the outgoing boot by its id (bounce knows it), not `-b -1`. The journal holds "State 'stop-sigterm' timed out. Killing." and "Failed unmounting X."; systemd-shutdown's "Failed to unmount" comes after journald is killed, so it isn't there.
 
-## Smaller
+## Other problems in existing code that reviews reported (unverified)
 
-- No lock against two concurrent `bounce`/`stop`/`tmux stop` runs on one machine.
-- No out-of-band power (IPMI, smart plug, hosting API) for a machine that never comes back, and no `start` (Wake-on-LAN) to pair with `stop`.
+From ~/.ai-code-reviews/gpt-6.2-sol+general/97e88a0365e2f5e2f53447e4ddfb2d6c8928a413: `check` doesn't do bounce's initrd address check; a GRUB mirror that isn't mounted drops out of preflight silently; the GRUB resolver ignores menu entry ids; the EFI `LoaderEntryDefault` variable and loader.conf's default are resolved in different orders by bootctl and systemd-boot; several commands (bounce, catch, stop, tmux stop, tmux start) can race on the pending capture, as reboop doesn't take a lock; a backward clock step can skip an overdue scrub.
 
 ## Not worth porting from machine-manager
 
-Config management, package upgrades, inventory DB and tags, fleet-wide `exec`: NixOS, deploy tools, and machines.jsonl cover these.
+Config management, package upgrades and fleet-wide `exec` belong to NixOS and deploy tools; machines.jsonl replaces the inventory, though not its tags.
