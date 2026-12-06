@@ -247,9 +247,11 @@ fn is_failure(error: &anyhow::Error) -> bool {
 /// the client makes: a session would get some (like SSH_CONNECTION), and a
 /// pane made through a client that isn't attached gets the client's PATH.
 /// (Sessions are made with -E too, since update-environment would take the
-/// missing DISPLAY and such as reasons to unset the server's in them.)
+/// missing DISPLAY and such as reasons to unset the server's in them.)  -u,
+/// since tmux otherwise prints "_" for every character that isn't ASCII
+/// (as in a session's name) to a client whose locale isn't UTF-8.
 fn client(server: &Server) -> String {
-    format!("{} env -i \"$(command -v tmux)\" -S {}", tmux::as_user(&server.user), shell_quote(&server.socket))
+    format!("{} env -i \"$(command -v tmux)\" -u -S {}", tmux::as_user(&server.user), shell_quote(&server.socket))
 }
 
 /// Runs `tmux ARGS` against `server` (see [`client`]), returning its
