@@ -14,8 +14,8 @@ use std::time::Duration;
 /// A timeout for commands that should finish right away.
 pub const QUICK: Duration = Duration::from_secs(30);
 
-/// How long to let [`Session::open`] take, which is long enough to
-/// authenticate with a key that needs a touch.
+/// How long to let a login, as by [`Session::open`], take, which is long
+/// enough to authenticate with a key that needs a touch.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Quotes `s` as a single word for sh(1).
@@ -352,8 +352,10 @@ mod tests {
     fn proxy_command_survives_ssh_and_sh() {
         let mut command = Command::new("printf");
         command.args(["%s|", "it's 100%", "$HOME"]);
+        let proxy = proxy_command(&command);
+        assert!(proxy.contains("'%%s|' 'it'\\''s 100%%'"), "{proxy}");
         // What ssh does with %%, then the shell
-        let proxy = proxy_command(&command).replace("%%", "%");
+        let proxy = proxy.replace("%%", "%");
         let output = Command::new("sh").arg("-c").arg(format!("exec {proxy}")).output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), "it's 100%|$HOME|");
     }

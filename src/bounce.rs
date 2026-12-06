@@ -11,7 +11,7 @@ use crate::config::{self, Machine};
 use crate::deadline::{Deadline, Permanent, retry};
 use crate::facts::{self, Job, Systems};
 use crate::human::{self, Style::{Bold, Red}};
-use crate::initrd::{self, Agent, UnlockError};
+use crate::initrd::{self, Agent, HostKeyCheck, UnlockError};
 use crate::passwords;
 use crate::preflight::{self, Facts};
 use crate::printer::{Printer, indented_list};
@@ -97,16 +97,14 @@ fn check_initrd_addresses(machine: &Machine, boots: &[DefaultBoot]) -> Result<()
 /// Makes sure that ssh will accept the host key of `machine`'s initrd, as
 /// the system profile `system` has the boot loader copy it in from the
 /// machine at the other end of `session` (see [`initrd::check_host_key`]),
-/// telling the user; or warns that it's unknown whether ssh will, if
-/// `system` doesn't have the boot loader copy an SSH private key into the
-/// initrd.
+/// telling the user; or warns that it's unknown whether ssh will.
 fn check_initrd_host_key(ssh: &Ssh, machine: &Machine, session: &mut Session, system: &str, printer: &mut Printer) -> Result<()> {
-    let keys = initrd::check_host_key(ssh, &machine.target(), &machine.initrd_target(), session, system)?;
-    if keys.is_empty() {
-        let unknown = "so it's unknown whether ssh will accept the initrd's host key";
-        printer.styled_line(Bold, &format!("{}: {system} doesn't have the boot loader copy an SSH private key into the initrd, {unknown}", machine.hostname));
-    } else {
-        printer.line("ssh will accept the initrd's host key");
+    match initrd::check_host_key(ssh, &machine.target(), &machine.initrd_target(), session, system)? {
+        HostKeyCheck::Accepted(_) => printer.line("ssh will accept the initrd's host key"),
+        HostKeyCheck::Unknown(why) => {
+            let hostname = &machine.hostname;
+            printer.styled_line(Bold, &format!("{hostname}: it's unknown whether ssh will accept the initrd's host key: {why}"));
+        }
     }
     Ok(())
 }

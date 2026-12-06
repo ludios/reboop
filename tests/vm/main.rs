@@ -19,7 +19,7 @@ use reboop::config::{Machine, TmuxPolicy};
 use reboop::deadline::{Deadline, Permanent};
 use reboop::edac::{self, Edac};
 use reboop::facts::{self, Rebuild};
-use reboop::initrd::{self, UnlockError};
+use reboop::initrd::{self, HostKeyCheck, UnlockError};
 use reboop::preflight;
 use reboop::printer::Printer;
 use reboop::processes::{self, Activity};
@@ -27,7 +27,7 @@ use reboop::ram;
 use reboop::reboot::{self, Down, Stopped};
 use reboop::resume::{self, Capture, Purpose};
 use reboop::smart::Smart;
-use reboop::ssh::{Session, shell_quote, wait_for_session};
+use reboop::ssh::{Session, Ssh, shell_quote, wait_for_session};
 use reboop::tmux::{self, CommandPatterns, Running, Server};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -779,8 +779,9 @@ fn luks_password_is_tested(vm: &Vm) -> Result<()> {
     Ok(())
 }
 
-/// ssh accepts the initrd's host key, as known_hosts has it, and refuses
-/// it with a known_hosts that has only the booted system's key.
+/// ssh accepts the initrd's host key, as known_hosts has it, or under the
+/// bare address, and refuses it with a known_hosts that has only the
+/// booted system's key.
 fn initrd_host_key_is_checked(vm: &Vm) -> Result<()> {
     let initrd = vm.manifest.initrd.as_ref().ok_or_else(|| anyhow!("{} doesn't have an initrd sshd", vm.manifest.hostname))?;
     let mut session = vm.session()?;
@@ -788,14 +789,20 @@ fn initrd_host_key_is_checked(vm: &Vm) -> Result<()> {
     let public: Vec<&str> = initrd.host_key_pub.split_whitespace().take(2).collect();
     let public = public.join(" ");
     // The initrd's key is in the Nix store, which others can read.
-    let keys = initrd::check_host_key(&vm.ssh, &vm.target, &vm.initrd_target, &mut session, &system)?;
+    let check = |ssh: &Ssh, session: &mut Session| initrd::check_host_key(ssh, &vm.target, &vm.initrd_target, session, &system);
+    let HostKeyCheck::Accepted(keys) = check(&vm.ssh, &mut session)? else { bail!("found no initrd host key to check") };
     assert_eq!(keys.iter().map(|key| key.public.as_str()).collect::<Vec<_>>(), [public.as_str()]);
 
     let known_hosts = tempfile::NamedTempFile::new()?;
-    std::fs::write(known_hosts.path(), format!("[127.0.0.1]:{} {}\n", vm.target.port, vm.manifest.host_key_pub))?;
     let mut ssh = vm.ssh.clone();
     ssh.extra_args.extend(["-o".into(), format!("UserKnownHostsFile={}", known_hosts.path().display())]);
-    let Err(error) = initrd::check_host_key(&ssh, &vm.target, &vm.initrd_target, &mut session, &system) else {
+    let system_line = format!("[127.0.0.1]:{} {}\n", vm.target.port, vm.manifest.host_key_pub);
+    // ssh falls back to the bare address for a port other than 22.
+    std::fs::write(known_hosts.path(), format!("{system_line}127.0.0.1 {public}\n"))?;
+    assert!(matches!(check(&ssh, &mut session)?, HostKeyCheck::Accepted(_)));
+
+    std::fs::write(known_hosts.path(), &system_line)?;
+    let Err(error) = check(&ssh, &mut session) else {
         bail!("ssh accepted the initrd's host key without it in known_hosts");
     };
     let error = error.to_string();

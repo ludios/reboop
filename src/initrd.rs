@@ -140,23 +140,35 @@ pub struct HostKey {
     pub public: String,
 }
 
+impl HostKey {
+    /// The key's type, e.g. "ssh-ed25519".
+    fn kind(&self) -> &str {
+        self.public.split(' ').next().unwrap_or_default()
+    }
+}
+
+/// What [`host_keys`] has ssh-keygen print on stderr if it can't read a file.
+const UNREADABLE: &str = "reboop-unreadable";
+
 /// The SSH host keys that the boot loader copies into `system`'s initrd
 /// from the machine at the other end of `session`: the files in `system`'s
 /// append-initrd-secrets (if it has one) that are SSH private keys, as they
-/// are now, by their public halves.
+/// are now, by their public halves.  Fails if a file can't be read.
 pub fn host_keys(session: &mut Session, system: &str) -> Result<Vec<HostKey>> {
     let script = shell_quote(&format!("{system}/append-initrd-secrets"));
     let script = session.run_ok(&format!("if [ -e {script} ]; then cat {script}; fi"), QUICK)?;
     let mut keys = Vec::new();
     for source in secret_sources(&script) {
-        // ssh-keygen refuses a key file that others can read (as anything
-        // in the Nix store is) if it's the file's owner, but not a pipe.
-        let derive = format!("cat {} | ssh-keygen -y -P '' -f /dev/stdin", shell_quote(&source));
+        // ssh-keygen refuses a key file of its user's that others can read
+        // or write (as anyone can read the Nix store), but not a pipe.
+        let derive = format!("{{ cat {} || echo {UNREADABLE} >&2; }} | ssh-keygen -y -P '' -f /dev/stdin", shell_quote(&source));
         let output = session.run(&derive, QUICK)?;
+        let stderr = output.stderr_text();
         let words: Vec<String> = output.stdout_text().split_whitespace().map(str::to_string).collect();
         match &words[..] {
             [kind, base64, ..] if output.status == 0 => keys.push(HostKey { source, public: format!("{kind} {base64}") }),
-            _ => debug!("{source} isn't an SSH private key: {}", output.stderr_text()),
+            _ if stderr.ends_with("invalid format") && !stderr.contains(UNREADABLE) => debug!("{source} isn't an SSH private key"),
+            _ => bail!("couldn't read {source}, which {system}'s append-initrd-secrets copies into the initrd: {stderr}"),
         }
     }
     Ok(keys)
@@ -166,8 +178,8 @@ pub fn host_keys(session: &mut Session, system: &str) -> Result<Vec<HostKey>> {
 const SSHD_STARTING: &str = "reboop-sshd-starting";
 
 /// A script that runs the machine's sshd in inetd mode on its stdin and
-/// stdout, with `keys` as its host keys.  sshd takes a host key file only
-/// if root alone can read it, so it gets copies.
+/// stdout, with `keys` as its host keys.  sshd refuses a host key file that
+/// others can read or write, so it gets copies, in a tmpfs.
 fn sshd_script(keys: &[HostKey]) -> String {
     let mut copy = String::new();
     let mut options = String::new();
@@ -177,33 +189,33 @@ fn sshd_script(keys: &[HostKey]) -> String {
     }
     format!(
         r#"set -eu
-t=$(mktemp -d)
+umask 077
+t=$(mktemp -d /run/reboop-sshd.XXXXXXXXXX)
 trap 'rm -rf "$t"' EXIT
 trap 'exit 1' HUP PIPE TERM
-umask 077
 sshd=$(command -v sshd) || {{ echo "there isn't an sshd on root's PATH" >&2; exit 1; }}
 {copy}echo {SSHD_STARTING} >&2
-"$sshd" -i -f /dev/null -o PidFile=none{options}
+"$sshd" -i -e -o LogLevel=ERROR -f /dev/null{options}
 "#
     )
 }
 
 /// Whether ssh accepted the host key of the sshd that [`sshd_script`]
 /// started, given what ssh and the ProxyCommand that ran the script printed
-/// on stderr (`stderr`): `Ok(())` if ssh got as far as failing to log in
-/// (being told to try no way but "none"), or else ssh's own words on the
-/// key.  Fails if `stderr` shows neither, as when the ProxyCommand couldn't
-/// log in to the machine.
+/// on stderr (`stderr`): `Ok(())` if ssh said that it couldn't log in
+/// (having been told to try nothing but "none"), or else what ssh said of
+/// the key.  Fails if `stderr` shows neither, as when the ProxyCommand
+/// couldn't log in to the machine, or sshd couldn't start.
 fn host_key_verdict(stderr: &str) -> Result<Result<(), String>> {
     let Some((_, after_start)) = stderr.split_once(SSHD_STARTING) else {
         bail!("couldn't start sshd with the initrd's host keys: {}", stderr.trim());
     };
-    if after_start.contains("Permission denied") {
-        return Ok(Ok(()));
+    if is_permanent_failure(after_start) {
+        let lines: Vec<&str> = after_start.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        return Ok(Err(lines.join("\n")));
     }
-    ensure!(is_permanent_failure(after_start), "ssh didn't say whether it would accept the initrd's host key: {}", after_start.trim());
-    let lines: Vec<&str> = after_start.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-    Ok(Err(lines.join("\n")))
+    ensure!(after_start.contains("Permission denied ("), "ssh didn't say whether it would accept the initrd's host key: {}", after_start.trim());
+    Ok(Ok(()))
 }
 
 /// An ssh to the initrd's sshd at `target` that runs [`AGENT_COMMAND`],
@@ -213,22 +225,51 @@ fn agent_ssh(ssh: &Ssh, target: &Target, options: &[&str]) -> Command {
     ssh.command(target, &options, AGENT_COMMAND)
 }
 
+/// What [`check_host_key`] found.
+#[derive(Debug)]
+pub enum HostKeyCheck {
+    /// ssh accepts the initrd's host key, which is one of these.
+    Accepted(Vec<HostKey>),
+    /// Why it's unknown whether ssh will accept the initrd's host key.
+    Unknown(String),
+}
+
 /// Makes sure that ssh will accept the host key of the initrd at `initrd`,
 /// as `system` has the boot loader copy it into the initrd from the
 /// machine at `machine`, at the other end of `session` (see [`host_keys`]).
 /// ssh itself decides, as it will for [`Agent::start`]: through a
 /// ProxyCommand that logs in to `machine` and runs its sshd with the
-/// initrd's host keys (see [`sshd_script`]).  Returns the keys, which are
-/// none if there's nothing to check.
-pub fn check_host_key(ssh: &Ssh, machine: &Target, initrd: &Target, session: &mut Session, system: &str) -> Result<Vec<HostKey>> {
+/// initrd's host keys (see [`sshd_script`]).  It's unknown whether ssh will
+/// if there isn't any host key, or if there are several of a type, since
+/// sshd offers only one of each type.
+pub fn check_host_key(ssh: &Ssh, machine: &Target, initrd: &Target, session: &mut Session, system: &str) -> Result<HostKeyCheck> {
     let keys = host_keys(session, system)?;
+    let secrets = format!("{system}/append-initrd-secrets");
     if keys.is_empty() {
-        return Ok(keys);
+        return Ok(HostKeyCheck::Unknown(format!("none of the files that {secrets} copies into the initrd is an SSH private key")));
     }
+    for (n, key) in keys.iter().enumerate() {
+        if let Some(other) = keys[n + 1..].iter().find(|other| other.kind() == key.kind()) {
+            let kind = key.kind();
+            let why = format!("{secrets} copies several {kind} private keys into the initrd ({} and {}), and sshd offers one of each type", key.source, other.source);
+            return Ok(HostKeyCheck::Unknown(why));
+        }
+    }
+
     let proxy = proxy_command(&ssh.command(machine, &["-T"], &sh_c(&sshd_script(&keys))));
     let timeout = format!("ConnectTimeout={}", OPEN_TIMEOUT.as_secs());
-    let options = ["-o", &format!("ProxyCommand={proxy}"), "-o", "PreferredAuthentications=none", "-o", &timeout];
-    let output = child::run(agent_ssh(ssh, initrd, &options), b"", Deadline::after(OPEN_TIMEOUT + QUICK))?;
+    // The verdict is in ssh's messages, and the ProxyCommand pipes bytes
+    // and is quoted for sh.
+    let options = [
+        "-o", &format!("ProxyCommand={proxy}"),
+        "-o", "ProxyUseFdpass=no",
+        "-o", "PreferredAuthentications=none",
+        "-o", "LogLevel=ERROR",
+        "-o", &timeout,
+    ];
+    let mut command = agent_ssh(ssh, initrd, &options);
+    command.env("SHELL", "/bin/sh");
+    let output = child::run(command, b"", Deadline::after(OPEN_TIMEOUT + QUICK))?;
     if let Err(refusal) = host_key_verdict(&String::from_utf8_lossy(&output.stderr))? {
         let name = if initrd.port == 22 { initrd.address.clone() } else { format!("[{}]:{}", initrd.address, initrd.port) };
         let lines: Vec<String> = keys.iter().map(|key| format!("{name} {}", key.public)).collect();
@@ -237,7 +278,7 @@ pub fn check_host_key(ssh: &Ssh, machine: &Target, initrd: &Target, session: &mu
             lines.join("\n")
         );
     }
-    Ok(keys)
+    Ok(HostKeyCheck::Accepted(keys))
 }
 
 /// Removes terminal escape sequences, which systemd uses for colors.
@@ -424,6 +465,9 @@ cp -a /nix/store/aaa-ssh_host_ed25519_key "$tmp/.initrd-secrets//etc/ssh/ssh_hos
             host_key_verdict(&unknown).unwrap(),
             Err("No ED25519 host key is known for [10.0.0.1]:23 and you have requested strict checking.\nHost key verification failed.".into())
         );
+        // A refusal counts, whatever else was said.
+        let refused = format!("{started}rm: Permission denied (it says)\nHost key verification failed.\n");
+        assert!(host_key_verdict(&refused).unwrap().is_err());
         // The ProxyCommand's own login was refused, before sshd started.
         assert!(host_key_verdict("root@one: Permission denied (publickey).\r\nConnection closed by UNKNOWN port 65535\r\n").is_err());
         assert!(host_key_verdict(&format!("{started}Connection closed by UNKNOWN port 65535\r\n")).is_err());
@@ -434,7 +478,7 @@ cp -a /nix/store/aaa-ssh_host_ed25519_key "$tmp/.initrd-secrets//etc/ssh/ssh_hos
         let key = |source: &str| HostKey { source: source.into(), public: "ssh-ed25519 AAAA".into() };
         let script = sshd_script(&[key("/a"), key("/it's")]);
         assert!(script.contains("cat '/a' >\"$t/0\"\ncat '/it'\\''s' >\"$t/1\"\n"), "{script}");
-        assert!(script.ends_with(" -i -f /dev/null -o PidFile=none -h \"$t/0\" -h \"$t/1\"\n"), "{script}");
+        assert!(script.ends_with(" -f /dev/null -h \"$t/0\" -h \"$t/1\"\n"), "{script}");
     }
 
     #[test]
