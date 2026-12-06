@@ -722,21 +722,39 @@ pub fn is_umask(umask: &str) -> bool {
     (1..=4).contains(&umask.len()) && umask.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
 }
 
+/// The start of a shell command line that runs the rest of the line as
+/// `user` (a name, or a numeric uid), with the user's primary group and
+/// supplementary groups.  Every tmux client that reboop runs has to run as
+/// its server's owner, never as root: a tmux client does what its server
+/// tells it (write a file, read one, run a command), and the server does
+/// what its owner tells it (as with a hook), so a client run as root would
+/// let the server's owner do those things as root.
+pub fn as_user(user: &str) -> String {
+    let user = shell_quote(user);
+    format!("setpriv --reuid={user} --regid=\"$(id -g -- {user})\" --init-groups --")
+}
+
 /// Lists what's in the tmux server with pid `pid` at `socket`, or returns
 /// `None` if it's gone.  Whatever keeps its sessions from being listed is
 /// its `error` instead.
 fn capture_server(session: &mut Session, socket: String, pid: u32) -> Result<Option<Server>> {
     let format: Vec<String> = PANE_FIELDS.iter().map(|field| format!("#{{{field}}}")).collect();
     // A line with the user and the server's umask (nothing, if the kernel
-    // doesn't show it), then the listing; or what's wrong, with status 3
+    // doesn't show it), then the listing; or what's wrong, with status 3.
+    // The tmux clients run as the server's owner (see [`as_user`] for why):
+    // with the server process's own uid and gid, so that an owner without a
+    // name will do, and with the owner's supplementary groups (none, if the
+    // owner has no name).
     let script = format!(
-        r#"ids=$(stat -c '%U %u' /proc/{pid} 2>/dev/null) || {{ echo gone; exit 0; }}
+        r#"ids=$(stat -c '%U %u %g' /proc/{pid} 2>/dev/null) || {{ echo gone; exit 0; }}
 set -- $ids
-[ "$1" = UNKNOWN ] && set -- "$2"
-printf '%s %s\n' "$1" "$(sed -n 's/^Umask:[[:space:]]*//p' /proc/{pid}/status 2>/dev/null)"
-answering=$(tmux -S {socket} display -p '#{{pid}}') || exit 2
+user=$1 uid=$2 gid=$3 groups=--init-groups
+[ "$user" = UNKNOWN ] && user=$uid groups=--clear-groups
+printf '%s %s\n' "$user" "$(sed -n 's/^Umask:[[:space:]]*//p' /proc/{pid}/status 2>/dev/null)"
+client() {{ setpriv --reuid="$uid" --regid="$gid" "$groups" -- tmux -S {socket} "$@"; }}
+answering=$(client display -p '#{{pid}}') || exit 2
 [ "$answering" = {pid} ] || {{ echo "another server (pid $answering) answers at its socket"; exit 3; }}
-exec tmux -S {socket} list-panes -a -F {}"#,
+client list-panes -a -F {}"#,
         shell_quote(&format.join(&FIELD_SEPARATOR.to_string())),
         socket = shell_quote(&socket)
     );

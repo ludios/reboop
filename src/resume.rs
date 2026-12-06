@@ -241,17 +241,21 @@ fn is_failure(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Failed>().is_some()
 }
 
-/// tmux, run with no environment, so that none of this session's reaches
-/// what it makes: a session would get some (like SSH_CONNECTION), and a
-/// pane made through a client that isn't attached gets the client's PATH.
+/// The start of a shell command line that runs a tmux client against the
+/// server at `server`'s socket: as `server`'s user (see [`tmux::as_user`]),
+/// and with no environment, so that none of this session's reaches what the
+/// client makes: a session would get some (like SSH_CONNECTION), and a pane
+/// made through a client that isn't attached gets the client's PATH.
 /// (Sessions are made with -E too, since update-environment would take the
 /// missing DISPLAY and such as reasons to unset the server's in them.)
-const BARE_TMUX: &str = "env -i \"$(command -v tmux)\"";
+fn client(server: &Server) -> String {
+    format!("{} env -i \"$(command -v tmux)\" -S {}", tmux::as_user(&server.user), shell_quote(&server.socket))
+}
 
-/// Runs `tmux ARGS` against the server at `socket` (as [`BARE_TMUX`]),
-/// returning its output.  A failure of tmux's is a [`Failed`].
-fn run_tmux(session: &mut Session, socket: &str, args: &str) -> Result<String> {
-    let output = session.run(&format!("{BARE_TMUX} -S {} {args}", shell_quote(socket)), QUICK)?;
+/// Runs `tmux ARGS` against `server` (see [`client`]), returning its
+/// output.  A failure of tmux's is a [`Failed`].
+fn run_tmux(session: &mut Session, server: &Server, args: &str) -> Result<String> {
+    let output = session.run(&format!("{} {args}", client(server)), QUICK)?;
     if output.status != 0 {
         return Err(Failed(format!("tmux {} failed: {}", args.split_whitespace().next().unwrap_or_default(), output.stderr_text())).into());
     }
@@ -316,11 +320,11 @@ fn start_server(session: &mut Session, server: &Server, first: &TmuxSession, cwd
     // systemd-run would otherwise expand $VARIABLEs in the command line
     let start = format!(
         "unit={unit} && systemd-run --quiet --unit=\"$unit\" --uid={} -p PAMName=login --expand-environment=no --description={} /bin/sh -c {} || exit 1
-i=0; until tmux -S {} has-session -t {} 2>/dev/null; do i=$((i + 1)); [ $i -ge {} ] && {{ systemctl status --no-pager \"$unit\" 2>&1; exit 1; }}; sleep 0.2; done",
+i=0; until {} has-session -t {} 2>/dev/null; do i=$((i + 1)); [ $i -ge {} ] && {{ systemctl status --no-pager \"$unit\" 2>&1; exit 1; }}; sleep 0.2; done",
         shell_quote(&server.user),
         shell_quote(&description),
         shell_quote(&script),
-        shell_quote(&server.socket),
+        client(server),
         shell_quote(&format!("={}", first.name)),
         SERVER_TIMEOUT.as_millis() / 200
     );
@@ -331,26 +335,26 @@ i=0; until tmux -S {} has-session -t {} 2>/dev/null; do i=$((i + 1)); [ $i -ge {
     Ok(())
 }
 
-/// Recreates `window` in the session `name` at `socket`: as the window
+/// Recreates `window` in the session `name` of `server`: as the window
 /// that's already there, `first` (its id, index and first pane's id, as the
 /// session was created with it), or as a new one.  Returns its id, and its
 /// pane ids, in the panes' order.
-fn create_window(session: &mut Session, socket: &str, name: &str, window: &Window, first: Option<(&str, u32, &str)>) -> Result<(String, Vec<String>)> {
+fn create_window(session: &mut Session, server: &Server, name: &str, window: &Window, first: Option<(&str, u32, &str)>) -> Result<(String, Vec<String>)> {
     let [first_pane, more @ ..] = &window.panes[..] else { return Err(Failed("the window has no panes".into()).into()) };
     let (window_id, mut pane_ids) = match first {
         Some((id, index, pane_id)) => {
             if index != window.index {
-                run_tmux(session, socket, &format!("move-window -s {id} -t {}", shell_quote(&format!("={name}:{}", window.index))))?;
+                run_tmux(session, server, &format!("move-window -s {id} -t {}", shell_quote(&format!("={name}:{}", window.index))))?;
             }
             if let Some(window_name) = &window.name {
-                run_tmux(session, socket, &format!("rename-window -t {id} {}", format_quote(window_name)))?;
+                run_tmux(session, server, &format!("rename-window -t {id} {}", format_quote(window_name)))?;
             }
             (id.to_string(), vec![pane_id.to_string()])
         }
         None => {
             let named = window.name.as_ref().map_or(String::new(), |window_name| format!(" -n {}", format_quote(window_name)));
             let target = shell_quote(&format!("={name}:{}", window.index));
-            let ids = run_tmux(session, socket, &format!("new-window -d -t {target} -c {}{named} -P -F '#{{window_id}} #{{pane_id}}'", format_quote(&first_pane.cwd)))?;
+            let ids = run_tmux(session, server, &format!("new-window -d -t {target} -c {}{named} -P -F '#{{window_id}} #{{pane_id}}'", format_quote(&first_pane.cwd)))?;
             let (window_id, pane_id) = ids.trim_end().split_once(' ').ok_or_else(|| Failed(format!("new-window printed {ids:?}")))?;
             (window_id.to_string(), vec![pane_id.to_string()])
         }
@@ -359,33 +363,33 @@ fn create_window(session: &mut Session, socket: &str, name: &str, window: &Windo
     // full width and 2 rows, for the layout to size.
     for pane in more {
         let previous = pane_ids.last().unwrap().clone();
-        let id = run_tmux(session, socket, &format!("split-window -d -f -v -l 2 -t {previous} -c {} -P -F '#{{pane_id}}'", format_quote(&pane.cwd)))?;
+        let id = run_tmux(session, server, &format!("split-window -d -f -v -l 2 -t {previous} -c {} -P -F '#{{pane_id}}'", format_quote(&pane.cwd)))?;
         pane_ids.push(id.trim_end().to_string());
     }
-    run_tmux(session, socket, &format!("select-layout -t {window_id} {}", shell_quote(&window.layout)))?;
+    run_tmux(session, server, &format!("select-layout -t {window_id} {}", shell_quote(&window.layout)))?;
     if let Some(active) = window.panes.iter().position(|pane| pane.active) {
-        run_tmux(session, socket, &format!("select-pane -t {}", pane_ids[active]))?;
+        run_tmux(session, server, &format!("select-pane -t {}", pane_ids[active]))?;
     }
     if window.active {
-        run_tmux(session, socket, &format!("select-window -t {window_id}"))?;
+        run_tmux(session, server, &format!("select-window -t {window_id}"))?;
     }
     Ok((window_id, pane_ids))
 }
 
 /// Links the window with id `linked`, which was made for another session,
-/// into the session `name` at `socket` as `window`, in place of `first` (the
+/// into the session `name` of `server` as `window`, in place of `first` (the
 /// window that the session was created with, and its index), if given.
-fn link_window(session: &mut Session, socket: &str, name: &str, window: &Window, linked: &str, first: Option<(&str, u32)>) -> Result<()> {
+fn link_window(session: &mut Session, server: &Server, name: &str, window: &Window, linked: &str, first: Option<(&str, u32)>) -> Result<()> {
     let target = shell_quote(&format!("={name}:{}", window.index));
     // -k: in place of the first window, if that's at the index
-    run_tmux(session, socket, &format!("link-window -d -k -s {linked} -t {target}"))?;
+    run_tmux(session, server, &format!("link-window -d -k -s {linked} -t {target}"))?;
     if let Some((id, index)) = first
         && index != window.index
     {
-        run_tmux(session, socket, &format!("kill-window -t {id}"))?;
+        run_tmux(session, server, &format!("kill-window -t {id}"))?;
     }
     if window.active {
-        run_tmux(session, socket, &format!("select-window -t {target}"))?;
+        run_tmux(session, server, &format!("select-window -t {target}"))?;
     }
     Ok(())
 }
@@ -405,16 +409,16 @@ enum NotReady {
     Unchecked(String),
 }
 
-/// Checks that the process in pane `pane_id` is in `pane`'s directory (by
-/// its real path, as the pane's may go through a symlink), and that the
-/// directory is on the filesystem mounted where it was.  If `prompt`, first
-/// waits (up to [`PROMPT_TIMEOUT`]) for the pane's shell to be at its prompt:
-/// in the foreground (its own process group, not a child's, is the
-/// terminal's foreground one), reading in non-canonical mode, as a line
-/// editor does.
-fn check_pane(session: &mut Session, socket: &str, pane_id: &str, pane: &Pane, prompt: bool) -> Result<Result<(), NotReady>> {
+/// Checks that the process in pane `pane_id` of `server` is in `pane`'s
+/// directory (by its real path, as the pane's may go through a symlink), and
+/// that the directory is on the filesystem mounted where it was.  If
+/// `prompt`, first waits (up to [`PROMPT_TIMEOUT`]) for the pane's shell to
+/// be at its prompt: in the foreground (its own process group, not a
+/// child's, is the terminal's foreground one), reading in non-canonical
+/// mode, as a line editor does.
+fn check_pane(session: &mut Session, server: &Server, pane_id: &str, pane: &Pane, prompt: bool) -> Result<Result<(), NotReady>> {
     let script = format!(
-        r#"set -- $(tmux -S {socket} display -p -t {pane_id} -F '#{{pane_pid}} #{{pane_tty}}' 2>/dev/null)
+        r#"set -- $({client} display -p -t {pane_id} -F '#{{pane_pid}} #{{pane_tty}}' 2>/dev/null)
 pid=$1 tty=$2
 [ -n "$tty" ] || exit 1
 if [ {} = 1 ]; then
@@ -431,7 +435,7 @@ m=$(findmnt -T {cwd} -n -o TARGET 2>/dev/null | head -n1)
         u8::from(prompt),
         PROMPT_TIMEOUT.as_millis() / 100,
         shell_quote(&pane.mountpoint),
-        socket = shell_quote(socket),
+        client = client(server),
         cwd = shell_quote(&pane.cwd)
     );
     let output = session.run(&script, PROMPT_TIMEOUT + QUICK)?;
@@ -465,7 +469,7 @@ fn restore_panes(session: &mut Session, server: &Server, patterns: &CommandPatte
             None => format!("{where_}: {why}"),
         };
         let typed = matches!(pane.running, Running::Typed { .. });
-        if let Err(not_ready) = check_pane(session, &server.socket, pane_id, pane, command.is_some() && typed)? {
+        if let Err(not_ready) = check_pane(session, server, pane_id, pane, command.is_some() && typed)? {
             problems.push(problem(match not_ready {
                 NotReady::Gone => "the pane was gone right after it was made".into(),
                 NotReady::NoPrompt => format!("its shell didn't reach its prompt within {}s", PROMPT_TIMEOUT.as_secs()),
@@ -481,16 +485,16 @@ fn restore_panes(session: &mut Session, server: &Server, patterns: &CommandPatte
             }
             continue;
         };
-        let socket = shell_quote(&server.socket);
+        let client = client(server);
         let run = match &pane.running {
             // Pasted as typed (with bracketed paste, so a line break doesn't
             // run what's before it), then Enter
             Running::Typed { command } => format!(
-                "{BARE_TMUX} -S {socket} set-buffer -b {BUFFER} -- {} && {BARE_TMUX} -S {socket} paste-buffer -p -d -b {BUFFER} -t {pane_id} && {BARE_TMUX} -S {socket} send-keys -t {pane_id} Enter",
+                "{client} set-buffer -b {BUFFER} -- {} && {client} paste-buffer -p -d -b {BUFFER} -t {pane_id} && {client} send-keys -t {pane_id} Enter",
                 shell_quote(command)
             ),
             // Through tmux's own parser, which takes the quoting back
-            Running::Started { command } => format!("printf '%s\\n' {} | {BARE_TMUX} -S {socket} source-file -", shell_quote(&format!("respawn-pane -k -t {pane_id} {command}"))),
+            Running::Started { command } => format!("printf '%s\\n' {} | {client} source-file -", shell_quote(&format!("respawn-pane -k -t {pane_id} {command}"))),
             _ => unreachable!("only typed and started commands are resumable"),
         };
         let output = session.run(&run, QUICK)?;
@@ -511,7 +515,7 @@ fn restore_panes(session: &mut Session, server: &Server, patterns: &CommandPatte
 fn restore_server(session: &mut Session, server: &Server, patterns: &CommandPatterns, problems: &mut Vec<String>, printer: &mut Printer) -> Result<()> {
     let socket = &server.socket;
     // The sessions already there, if a server's running at the socket
-    let mut existing = match run_tmux(session, socket, "list-sessions -F '#{session_name}'") {
+    let mut existing = match run_tmux(session, server, "list-sessions -F '#{session_name}'") {
         Ok(names) => Some(names.lines().map(String::from).collect::<Vec<_>>()),
         Err(error) if is_failure(&error) => None,
         Err(error) => return Err(error),
@@ -552,7 +556,7 @@ fn restore_server(session: &mut Session, server: &Server, patterns: &CommandPatt
             let active = tmux_session.windows.iter().find(|window| window.active);
             let select = active.map_or(String::new(), |window| format!(" \\; select-window -t {}", shell_quote(&format!("={name}:{}", window.index))));
             let joined = format!("new-session -d -E -s {} -t {} -c {}{select}", format_quote(name), shell_quote(&format!("={first}")), format_quote(&first_pane.cwd));
-            match run_tmux(session, socket, &joined) {
+            match run_tmux(session, server, &joined) {
                 Ok(_) => existing.get_or_insert_with(Vec::new).push(name.clone()),
                 Err(error) if is_failure(&error) => problems.push(not_recreated(&error)),
                 Err(error) => return Err(error),
@@ -564,11 +568,11 @@ fn restore_server(session: &mut Session, server: &Server, patterns: &CommandPatt
             // rather than being tried again for each session.
             None => {
                 start_server(session, server, tmux_session, &first_pane.cwd)?;
-                run_tmux(session, socket, &format!("display -p -t {} -F '#{{window_id}} #{{window_index}} #{{pane_id}}'", shell_quote(&format!("={name}:^"))))
+                run_tmux(session, server, &format!("display -p -t {} -F '#{{window_id}} #{{window_index}} #{{pane_id}}'", shell_quote(&format!("={name}:^"))))
             }
             Some(_) => run_tmux(
                 session,
-                socket,
+                server,
                 &format!("new-session -d -E -s {} -x {STAGING_SIZE} -y {STAGING_SIZE} -c {} -P -F '#{{window_id}} #{{window_index}} #{{pane_id}}'", format_quote(name), format_quote(&first_pane.cwd)),
             ),
         };
@@ -591,7 +595,7 @@ fn restore_server(session: &mut Session, server: &Server, patterns: &CommandPatt
             let window_not_recreated = |error: &anyhow::Error| format!("{}'s {name}:{} couldn't be recreated: {error:#}", server.user, window.index);
             let first_pane_id = window.panes.first().map_or("", |pane| pane.id.as_str());
             if let Some(linked) = made.get(first_pane_id) {
-                match link_window(session, socket, name, window, linked, (i == 0).then_some((window_id, index))) {
+                match link_window(session, server, name, window, linked, (i == 0).then_some((window_id, index))) {
                     Ok(()) => {}
                     Err(error) if is_failure(&error) => problems.push(window_not_recreated(&error)),
                     Err(error) => return Err(error),
@@ -599,7 +603,7 @@ fn restore_server(session: &mut Session, server: &Server, patterns: &CommandPatt
                 continue;
             }
             let first = (i == 0).then_some((window_id, index, pane_id));
-            let (new_id, pane_ids) = match create_window(session, socket, name, window, first) {
+            let (new_id, pane_ids) = match create_window(session, server, name, window, first) {
                 Ok(made) => made,
                 Err(error) if is_failure(&error) => {
                     problems.push(window_not_recreated(&error));
@@ -673,8 +677,8 @@ pub fn restore_pending(session: &mut Session, machine: &Machine, printer: &mut P
 fn stop_servers(session: &mut Session, capture: &Capture, printer: &mut Printer) -> Result<()> {
     for server in &capture.servers {
         let script = format!(
-            "tmux -S {} kill-server; i=0; while [ -d /proc/{} ]; do i=$((i + 1)); [ $i -ge {} ] && exit 1; sleep 0.1; done",
-            shell_quote(&server.socket),
+            "{} kill-server; i=0; while [ -d /proc/{} ]; do i=$((i + 1)); [ $i -ge {} ] && exit 1; sleep 0.1; done",
+            client(server),
             server.pid,
             STOP_TIMEOUT.as_millis() / 100
         );
