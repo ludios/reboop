@@ -428,15 +428,18 @@ enum NotReady {
 /// `prompt`, first waits (up to [`PROMPT_TIMEOUT`]) for the pane's shell to
 /// be at its prompt: in the foreground (its own process group, not a
 /// child's, is the terminal's foreground one), reading in non-canonical
-/// mode, as a line editor does.
+/// mode, as a line editor does.  The pane's pid and terminal are the
+/// server's word, so the pid has to be a number, and the terminal is opened
+/// as `server`'s user (see [`tmux::as_user`]).
 fn check_pane(session: &mut Session, server: &Server, pane_id: &str, pane: &Pane, prompt: bool) -> Result<Result<(), NotReady>> {
     let script = format!(
         r#"set -- $({client} display -p -t {pane_id} -F '#{{pane_pid}} #{{pane_tty}}' 2>/dev/null)
 pid=$1 tty=$2
 [ -n "$tty" ] || exit 1
+case $pid in *[!0-9]*) echo "tmux printed an unexpected pane_pid" >&2; exit 5;; esac
 if [ {} = 1 ]; then
     i=0
-    until [ "$(ps -o tpgid= -p $pid | tr -d ' ')" = "$pid" ] && stty -F "$tty" -a 2>/dev/null | grep -q -- '-icanon'; do
+    until [ "$(ps -o tpgid= -p $pid | tr -d ' ')" = "$pid" ] && {as_user} stty -F "$tty" -a 2>/dev/null | grep -q -- '-icanon'; do
         [ -d /proc/$pid ] || exit 1
         i=$((i + 1)); [ $i -ge {} ] && exit 2; sleep 0.1
     done
@@ -449,6 +452,7 @@ m=$(findmnt -T {cwd} -n -o TARGET 2>/dev/null | head -n1)
         PROMPT_TIMEOUT.as_millis() / 100,
         shell_quote(&pane.mountpoint),
         client = client(server),
+        as_user = tmux::as_user(&server.user),
         cwd = shell_quote(&pane.cwd)
     );
     let output = session.run(&script, PROMPT_TIMEOUT + QUICK)?;
