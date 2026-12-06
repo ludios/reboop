@@ -94,20 +94,29 @@ fn check_initrd_addresses(machine: &Machine, boots: &[DefaultBoot]) -> Result<()
     Ok(())
 }
 
-/// Makes sure that `machine`'s initrd, as `facts` say the machine at the
-/// other end of `session` will boot it, will be where bounce looks for it
-/// (see [`check_initrd_addresses`]), and that ssh will accept its host key
-/// (see [`initrd::check_host_key`]).  Returns the name that ssh knows the
-/// key under.
-fn check_initrd(ssh: &Ssh, machine: &Machine, session: &mut Session, facts: &Facts) -> Result<String> {
-    check_initrd_addresses(machine, &facts.boot)?;
-    initrd::check_host_key(ssh, &machine.initrd_target(), session, &facts.systems.default)
+/// Makes sure that ssh will accept the host key of `machine`'s initrd, as
+/// the system profile `system` has the boot loader copy it in from the
+/// machine at the other end of `session` (see [`initrd::check_host_key`]),
+/// telling the user; or warns that it's unknown whether ssh will, if
+/// `system` doesn't have the boot loader copy an SSH private key into the
+/// initrd.
+fn check_initrd_host_key(ssh: &Ssh, machine: &Machine, session: &mut Session, system: &str, printer: &mut Printer) -> Result<()> {
+    let keys = initrd::check_host_key(ssh, &machine.target(), &machine.initrd_target(), session, system)?;
+    if keys.is_empty() {
+        let unknown = "so it's unknown whether ssh will accept the initrd's host key";
+        printer.styled_line(Bold, &format!("{}: {system} doesn't have the boot loader copy an SSH private key into the initrd, {unknown}", machine.hostname));
+    } else {
+        printer.line("ssh will accept the initrd's host key");
+    }
+    Ok(())
 }
 
 /// The password that `machine`'s initrd will ask for, if any: if `machine`
 /// (at the other end of `session`) has a LUKS device beneath /, gets it from
-/// `password`, and makes sure that it opens the device, and that bounce
-/// will reach the initrd, given `facts` (see [`check_initrd`]).
+/// `password`, and makes sure that it opens the device; and makes sure,
+/// given `facts`, that the initrd will be where bounce looks for it (see
+/// [`check_initrd_addresses`]) and that ssh will accept its host key (see
+/// [`check_initrd_host_key`]).
 fn password_for_initrd(
     ssh: &Ssh,
     machine: &Machine,
@@ -121,8 +130,8 @@ fn password_for_initrd(
         printer.line("There's no LUKS device beneath /, so there'll be nothing to unlock");
         return Ok(None);
     }
-    let name = check_initrd(ssh, machine, session, facts)?;
-    printer.line(&format!("known_hosts has the initrd's host key for {}", printer.bold(&name)));
+    check_initrd_addresses(machine, &facts.boot)?;
+    check_initrd_host_key(ssh, machine, session, &facts.systems.default, printer)?;
     let password = password().with_context(|| format!("couldn't get the stored LUKS password (`reboop set-luks-password {hostname}` sets it)"))?;
     let deadline = Deadline::after(OPEN_TIMEOUT + QUICK);
     let (device, opens) = initrd::test_luks_password(ssh, &machine.target(), &password, deadline)?;
@@ -192,13 +201,19 @@ fn check(ssh: &Ssh, machine: &Machine, down: Down, printer: &mut Printer) -> Res
 /// take down, as testing the password and stopping services take a while,
 /// during which a timer, say, may have started an upgrade or scrub.
 /// Stopping services changes the load and network traffic, so those don't
-/// count.  If it's to be unlocked after a reboot (`luks`), also makes sure
-/// that bounce will still reach its initrd (see [`check_initrd`]).
-/// Returns the facts and the reasons not to (none if it's okay).
-fn check_again(ssh: &Ssh, machine: &Machine, session: &mut Session, luks: bool) -> Result<(Facts, Vec<String>)> {
+/// count.  If it's to be unlocked after a reboot, the initrd of the system
+/// profile `initrd_system` having been checked, also makes sure that the
+/// initrd will still be where bounce looks for it, and if the profile has
+/// changed, that ssh will accept the new one's host key (see
+/// [`check_initrd_host_key`], which tells the user).  Returns the facts and
+/// the reasons not to (none if it's okay).
+fn check_again(ssh: &Ssh, machine: &Machine, session: &mut Session, initrd_system: Option<&str>, printer: &mut Printer) -> Result<(Facts, Vec<String>)> {
     let facts = preflight::gather(session, &machine.hostname)?;
-    if luks {
-        check_initrd(ssh, machine, session, &facts)?;
+    if let Some(system) = initrd_system {
+        check_initrd_addresses(machine, &facts.boot)?;
+        if facts.systems.default != system {
+            check_initrd_host_key(ssh, machine, session, &facts.systems.default, printer)?;
+        }
     }
     let blockers = preflight::blockers_ignoring_load_and_network(machine, &facts);
     Ok((facts, blockers))
@@ -228,20 +243,27 @@ fn save_for_resume(session: &mut Session, facts: &Facts, down: Down, machine: &M
 
 /// Stops `machine`'s stop_services over `session` (see [`stop_services`]),
 /// checks again whether it's okay to take `down` (see [`check_again`],
-/// which `luks` is for), and saves what's in its tmux servers (see
+/// which `initrd_system` is for), and saves what's in its tmux servers (see
 /// [`save_for_resume`]), telling the user.  Returns the facts and the
 /// problems so far (services that didn't stop cleanly) if so; or else the
 /// reasons not to.  Whenever this function doesn't return the facts (on
 /// returning reasons not to, or an error, even one from partway through
 /// stopping the services), it lists the units that [`stop_services`]
 /// stopped, which it leaves stopped.
-fn stop_and_check_again(ssh: &Ssh, machine: &Machine, session: &mut Session, down: Down, luks: bool, printer: &mut Printer) -> Result<Checked<(Facts, Vec<String>)>> {
+fn stop_and_check_again(
+    ssh: &Ssh,
+    machine: &Machine,
+    session: &mut Session,
+    down: Down,
+    initrd_system: Option<&str>,
+    printer: &mut Printer,
+) -> Result<Checked<(Facts, Vec<String>)>> {
     let hostname = &machine.hostname;
     let mut stopped = Vec::new();
     let mut stop_and_check = || -> Result<Checked<(Facts, Vec<String>)>> {
         let problems = stop_services(machine, session, &mut stopped, printer)?;
         printer.line(&format!("Checking again whether {hostname} is okay to {}", down.verb()));
-        let (facts, blockers) = check_again(ssh, machine, session, luks)?;
+        let (facts, blockers) = check_again(ssh, machine, session, initrd_system, printer)?;
         if !blockers.is_empty() {
             printer.styled_line(Red, &indented_list(&format!("Not {} {hostname} after all:", down.gerund()), &blockers));
             return Ok(Err(blockers));
@@ -563,7 +585,7 @@ pub fn bounce(ssh: &Ssh, machine: &Machine, password: impl FnOnce() -> Result<St
         }
     }
     let password = password_for_initrd(ssh, machine, &mut session, &facts, password, printer).with_context(not_rebooted)?;
-    let (facts, mut problems) = match stop_and_check_again(ssh, machine, &mut session, Down::Reboot, password.is_some(), printer).with_context(not_rebooted)? {
+    let (facts, mut problems) = match stop_and_check_again(ssh, machine, &mut session, Down::Reboot, password.is_some().then_some(facts.systems.default.as_str()), printer).with_context(not_rebooted)? {
         Ok(stopped) => stopped,
         Err(blockers) => return Ok(Outcome::NotOkay(blockers)),
     };
@@ -641,7 +663,7 @@ pub fn stop(ssh: &Ssh, machine: &Machine, printer: &mut Printer) -> Result<Outco
     };
     let systems = &facts.systems;
     printer.line(&format!("{hostname} is okay to shut down, and will boot {} with kernel {} next time", printer.bold(&systems.default), printer.bold(&systems.default_kernel)));
-    let (_, problems) = match stop_and_check_again(ssh, machine, &mut session, Down::Shutdown, false, printer).with_context(not_stopped)? {
+    let (_, problems) = match stop_and_check_again(ssh, machine, &mut session, Down::Shutdown, None, printer).with_context(not_stopped)? {
         Ok(stopped) => stopped,
         Err(blockers) => return Ok(Outcome::NotOkay(blockers)),
     };

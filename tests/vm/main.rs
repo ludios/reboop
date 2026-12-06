@@ -27,7 +27,7 @@ use reboop::ram;
 use reboop::reboot::{self, Down, Stopped};
 use reboop::resume::{self, Capture, Purpose};
 use reboop::smart::Smart;
-use reboop::ssh::{PublicKey, Session, shell_quote, wait_for_session};
+use reboop::ssh::{Session, shell_quote, wait_for_session};
 use reboop::tmux::{self, CommandPatterns, Running, Server};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -84,7 +84,7 @@ fn session_runs_commands(vm: &Vm) -> Result<()> {
     assert_eq!(big.lines().count(), 300_000);
 
     // The tools the primitives use are on the PATH.
-    sh(&mut session, "command -v systemctl btrfs findmnt ps dmesg base64 mktemp ss stat stty tmux setpriv id systemd-run systemd-escape")?;
+    sh(&mut session, "command -v systemctl btrfs findmnt ps dmesg base64 mktemp ss stat stty tmux setpriv id ssh-keygen sshd systemd-run systemd-escape")?;
     Ok(())
 }
 
@@ -779,23 +779,28 @@ fn luks_password_is_tested(vm: &Vm) -> Result<()> {
     Ok(())
 }
 
+/// ssh accepts the initrd's host key, as known_hosts has it, and refuses
+/// it with a known_hosts that has only the booted system's key.
 fn initrd_host_key_is_checked(vm: &Vm) -> Result<()> {
-    let initrd = vm.manifest.initrd.as_ref().ok_or_else(|| anyhow!("{} has no initrd sshd", vm.manifest.hostname))?;
+    let initrd = vm.manifest.initrd.as_ref().ok_or_else(|| anyhow!("{} doesn't have an initrd sshd", vm.manifest.hostname))?;
     let mut session = vm.session()?;
     let system = facts::systems(&mut session)?.default;
+    let public: Vec<&str> = initrd.host_key_pub.split_whitespace().take(2).collect();
+    let public = public.join(" ");
     // The initrd's key is in the Nix store, which others can read.
-    let keys = initrd::host_keys(&mut session, &system)?;
-    let key = PublicKey::parse(&initrd.host_key_pub)?;
-    assert_eq!(keys.iter().map(|host_key| &host_key.key).collect::<Vec<_>>(), [&key]);
-    let name = format!("[127.0.0.1]:{}", vm.initrd_target.port);
-    assert_eq!(initrd::check_host_key(&vm.ssh, &vm.initrd_target, &mut session, &system)?, name);
+    let keys = initrd::check_host_key(&vm.ssh, &vm.target, &vm.initrd_target, &mut session, &system)?;
+    assert_eq!(keys.iter().map(|key| key.public.as_str()).collect::<Vec<_>>(), [public.as_str()]);
 
+    let known_hosts = tempfile::NamedTempFile::new()?;
+    std::fs::write(known_hosts.path(), format!("[127.0.0.1]:{} {}\n", vm.target.port, vm.manifest.host_key_pub))?;
     let mut ssh = vm.ssh.clone();
-    ssh.extra_args.extend(["-o".into(), "UserKnownHostsFile=/dev/null".into()]);
-    let Err(error) = initrd::check_host_key(&ssh, &vm.initrd_target, &mut session, &system) else {
-        bail!("accepted the initrd's host key without known_hosts");
+    ssh.extra_args.extend(["-o".into(), format!("UserKnownHostsFile={}", known_hosts.path().display())]);
+    let Err(error) = initrd::check_host_key(&ssh, &vm.target, &vm.initrd_target, &mut session, &system) else {
+        bail!("ssh accepted the initrd's host key without it in known_hosts");
     };
-    assert!(error.to_string().ends_with(&format!(":\n{name} {key}")), "{error:#}");
+    let error = error.to_string();
+    assert!(error.contains("\nHost key verification failed.\n"), "{error}");
+    assert!(error.ends_with(&format!(":\n[127.0.0.1]:{} {public}", vm.initrd_target.port)), "{error}");
     Ok(())
 }
 
@@ -979,8 +984,7 @@ fn bounce_into_new_default_configuration(vm: &Vm) -> Result<()> {
     assert!(printed.contains(&stopping), "{printed}");
     assert!(printed.contains(&format!("\ntmux: will resume commands:\n    tester's work:0.0 in /var/tmp: sleep 601\nAsking {hostname} to reboot\n")), "{printed}");
     if vm.manifest.initrd.is_some() {
-        let host_key = format!("\nknown_hosts has the initrd's host key for [127.0.0.1]:{}\n", vm.initrd_target.port);
-        assert!(printed.contains(&host_key), "{printed}");
+        assert!(printed.contains("\nssh will accept the initrd's host key\n"), "{printed}");
         assert!(printed.contains("\nThe stored LUKS password opens /dev/vda2\n"));
     } else {
         assert!(printed.contains("\nThere's no LUKS device beneath /, so there'll be nothing to unlock\n"));
