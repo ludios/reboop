@@ -1240,11 +1240,17 @@ fn tmux_clients_run_as_the_servers_owner(vm: &Vm) -> Result<()> {
     wait_for(|| Ok(pane(&tester_tmux(&mut session)?, "work:0.0")?.running == Running::Typed { command: "sleep 601".into() }))?;
     assert_eq!(written(&mut session)?, "tester display-message\ntester list-panes\n");
 
+    // The files are removed before each step: one that root wrote over
+    // would still be tester's.
+    let clear = |session: &mut Session| sh(session, &format!("rm -f {hooked}/*"));
     let resuming = resuming_machine(vm, &["sleep 601"]);
     let mut printed = Vec::new();
+    clear(&mut session)?;
     let refused = resume::stop(&vm.ssh, &resuming, &mut Printer::new(&mut printed, false, None, None))?;
     assert_eq!(refused, Vec::<String>::new());
+    assert_eq!(written(&mut session)?, "tester display-message\ntester list-panes\n");
     assert_eq!(tmux::capture(&mut session)?, Vec::<Server>::new());
+    clear(&mut session)?;
     let problems = resume::start(&vm.ssh, &resuming, None, &mut Printer::new(&mut printed, false, None, None))?;
     let printed = String::from_utf8(printed)?;
     print!("{printed}");
