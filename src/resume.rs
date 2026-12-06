@@ -308,14 +308,14 @@ fn wait_for_mounts(session: &mut Session, printer: &mut Printer) -> Result<bool>
 /// logind session scope of the user's, as a login would, where it stays
 /// once the unit is done, like a tmux left behind by logging out.  The
 /// server gets the umask that `server` was captured with, if the capture has
-/// it, or else the one that the unit gives it.  Any directory that's missing
-/// on the way to the socket is made accessible to the user only, with
-/// `umask 077` in a subshell, so that this umask doesn't reach the server
-/// (and through it, its panes).  The server isn't started in a directory
-/// where someone else could put another in its place (see `only_theirs` in
-/// [`tmux::CLIENT_FUNCTIONS`]).
+/// it, or else the one that the unit gives it.  Before that, the user makes
+/// any directory that's missing on the way to the socket, accessible to the
+/// user only.  The server isn't started in a directory where someone else
+/// could put another in its place (see `only_theirs` in
+/// [`tmux::CLIENT_FUNCTIONS`]), and it's started at the directory's real
+/// path, which is the one that was checked.
 fn start_server(session: &mut Session, server: &Server, first: &TmuxSession, cwd: &str) -> Result<()> {
-    let socket_dir = server.socket.rsplit_once('/').map_or(".", |(dir, _)| dir);
+    let (socket_dir, socket_name) = server.socket.rsplit_once('/').unwrap_or((".", &server.socket));
     let mut set_umask = String::new();
     if let Some(umask) = &server.umask {
         // It goes into a shell script, and a capture can be edited.
@@ -324,26 +324,30 @@ fn start_server(session: &mut Session, server: &Server, first: &TmuxSession, cwd
         }
         set_umask = format!("umask {umask} && ");
     }
-    let script = tmux::with_client_functions(&format!(
-        "(umask 077 && mkdir -p {dir}) || exit 1
-only_theirs \"$(id -u)\" \"$(realpath -- {dir})\" || {{ echo \"not starting tmux at \"{socket}\": $why\" >&2; exit 1; }}
-{set_umask}exec tmux -S {socket} new-session -d -s {} -x {STAGING_SIZE} -y {STAGING_SIZE} -c {}",
+    // The unit's script, whose $1 is the real path of the socket's directory
+    let script = format!(
+        "{set_umask}exec tmux -S \"$1\"/{} new-session -d -s {} -x {STAGING_SIZE} -y {STAGING_SIZE} -c {}",
+        shell_quote(socket_name),
         format_quote(&first.name),
-        format_quote(cwd),
-        dir = shell_quote(socket_dir),
-        socket = shell_quote(&server.socket)
-    ));
+        format_quote(cwd)
+    );
     let unit = format!("reboop-tmux-$(systemd-escape -- {})-$(date +%s%N)", shell_quote(&server.user));
     let description = format!("reboop: {}'s tmux server at {}", server.user, server.socket);
     // systemd-run would otherwise expand $VARIABLEs in the command line.
     // The last try says on stderr why the server doesn't answer.
     let start = tmux::with_client_functions(&format!(
-        "unit={unit} && systemd-run --quiet --unit=\"$unit\" --uid={} -p PAMName=login --expand-environment=no --description={} /bin/sh -c {} || exit 1
+        "as_user {user} sh -c {} || exit 1
+dir=$(realpath -- {dir}) && uid=$(id -u -- {user}) || exit 1
+only_theirs \"$uid\" \"$dir\" || {{ echo \"not starting tmux at \"{socket}\": $why\" >&2; exit 1; }}
+unit={unit} && systemd-run --quiet --unit=\"$unit\" --uid={user} -p PAMName=login --expand-environment=no --description={} /bin/sh -c {} sh \"$dir\" || exit 1
 i=0; until {has_session} 2>/dev/null; do i=$((i + 1)); [ $i -ge {} ] && {{ {has_session}; systemctl status --no-pager \"$unit\" 2>&1; exit 1; }}; sleep 0.2; done",
-        shell_quote(&server.user),
+        shell_quote(&format!("umask 077 && mkdir -p {}", shell_quote(socket_dir))),
         shell_quote(&description),
         shell_quote(&script),
         SERVER_TIMEOUT.as_millis() / 200,
+        user = shell_quote(&server.user),
+        dir = shell_quote(socket_dir),
+        socket = shell_quote(&server.socket),
         has_session = format!("{} has-session -t {}", client(server), shell_quote(&format!("={}", first.name)))
     ));
     let output = session.run(&start, SERVER_TIMEOUT + QUICK)?;

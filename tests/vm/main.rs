@@ -1298,10 +1298,18 @@ fn tmux_sockets_that_others_could_take_over_are_refused(vm: &Vm) -> Result<()> {
     let machine = resuming_machine(vm, &[]);
     let refused = resume::stop(&vm.ssh, &machine, &mut Printer::new(&mut Vec::new(), false, None, None))?;
     assert_eq!(refused, Vec::<String>::new());
+    let (path, _) = resume::pending(&mut session)?.ok_or_else(|| anyhow!("nothing is pending"))?;
     sh(&mut session, &format!("rm -rf /tmp/tmux-1000 && mkdir /tmp/tmux-1000 && tmux -S {TESTER_SOCKET} new-session -d -s theirs"))?;
     let problems = resume::start(&vm.ssh, &machine, None, &mut Printer::new(&mut Vec::new(), false, None, None))?;
     assert_eq!(problems, [format!("tester's server at {TESTER_SOCKET} couldn't be brought back: not connecting to {TESTER_SOCKET} as tester: {TESTER_SOCKET} belongs to uid 0")]);
     assert_eq!(sh(&mut session, &format!("tmux -S {TESTER_SOCKET} list-sessions -F '#{{session_name}}'"))?, "theirs\n");
+    // Nor is a server started for them in a directory that anyone can write
+    // to.
+    sh(&mut session, &format!("tmux -S {TESTER_SOCKET} kill-server && rm -f {TESTER_SOCKET} && chmod 777 /tmp/tmux-1000"))?;
+    let problems = resume::start(&vm.ssh, &machine, Some(&path), &mut Printer::new(&mut Vec::new(), false, None, None))?;
+    let refusal = format!("tester's server at {TESTER_SOCKET} couldn't be brought back: the server didn't start: not starting tmux at {TESTER_SOCKET}: others can write to /tmp/tmux-1000, which isn't sticky");
+    assert!(problems.len() == 1 && problems[0].starts_with(&refusal), "{problems:?}");
+    assert_eq!(tmux::capture(&mut session)?, Vec::<Server>::new());
     clean_up(&mut session)
 }
 
