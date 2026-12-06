@@ -262,6 +262,19 @@ fn run_tmux(session: &mut Session, server: &Server, args: &str) -> Result<String
     Ok(output.stdout_text())
 }
 
+/// `id` if it's a tmux id of the kind that starts with `sigil`, like "@12"
+/// for a window ('@') or "%3" for a pane ('%'); else a [`Failed`].  The ids
+/// that a server prints go into shell scripts that root runs, and what a
+/// server prints is its owner's word: a `command-alias` in the owner's
+/// ~/.tmux.conf can put anything in place of a command's output.
+fn checked_id(id: &str, sigil: char) -> Result<&str> {
+    let digits = id.strip_prefix(sigil).unwrap_or_default();
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Failed(format!("tmux printed {id:?} where the id of a window or pane (like {sigil}1) was expected")).into());
+    }
+    Ok(id)
+}
+
 /// `value` as a tmux argument that tmux expands as a format, like a `-c`
 /// directory or a session or window name, with its "#"s kept.
 fn format_quote(value: &str) -> String {
@@ -356,7 +369,7 @@ fn create_window(session: &mut Session, server: &Server, name: &str, window: &Wi
             let target = shell_quote(&format!("={name}:{}", window.index));
             let ids = run_tmux(session, server, &format!("new-window -d -t {target} -c {}{named} -P -F '#{{window_id}} #{{pane_id}}'", format_quote(&first_pane.cwd)))?;
             let (window_id, pane_id) = ids.trim_end().split_once(' ').ok_or_else(|| Failed(format!("new-window printed {ids:?}")))?;
-            (window_id.to_string(), vec![pane_id.to_string()])
+            (checked_id(window_id, '@')?.to_string(), vec![checked_id(pane_id, '%')?.to_string()])
         }
     };
     // Each pane after the first is split off below the one before it, at
@@ -364,7 +377,7 @@ fn create_window(session: &mut Session, server: &Server, name: &str, window: &Wi
     for pane in more {
         let previous = pane_ids.last().unwrap().clone();
         let id = run_tmux(session, server, &format!("split-window -d -f -v -l 2 -t {previous} -c {} -P -F '#{{pane_id}}'", format_quote(&pane.cwd)))?;
-        pane_ids.push(id.trim_end().to_string());
+        pane_ids.push(checked_id(id.trim_end(), '%')?.to_string());
     }
     run_tmux(session, server, &format!("select-layout -t {window_id} {}", shell_quote(&window.layout)))?;
     if let Some(active) = window.panes.iter().position(|pane| pane.active) {
@@ -591,6 +604,8 @@ fn restore_server(session: &mut Session, server: &Server, patterns: &CommandPatt
         let unexpected = || Failed(format!("unexpected tmux output {created:?}"));
         let [window_id, index, pane_id] = created.split_whitespace().collect::<Vec<_>>()[..] else { return Err(unexpected().into()) };
         let index: u32 = index.parse().map_err(|_| unexpected())?;
+        let window_id = checked_id(window_id, '@')?;
+        let pane_id = checked_id(pane_id, '%')?;
         for (i, window) in tmux_session.windows.iter().enumerate() {
             let window_not_recreated = |error: &anyhow::Error| format!("{}'s {name}:{} couldn't be recreated: {error:#}", server.user, window.index);
             let first_pane_id = window.panes.first().map_or("", |pane| pane.id.as_str());
@@ -864,6 +879,15 @@ mod tests {
         assert_eq!(told(&test_machine(), Purpose::Reboot),   wrote);
         assert_eq!(told(&test_machine(), Purpose::Shutdown), format!("{wrote}tmux: `reboop catch one` will bring tmux back\n"));
         assert_eq!(told(&test_machine(), Purpose::TmuxStop), format!("{wrote}tmux: `reboop tmux start one` will bring tmux back\n"));
+    }
+
+    #[test]
+    fn checks_ids() {
+        assert_eq!(checked_id("@12", '@').unwrap(), "@12");
+        assert_eq!(checked_id("%0", '%').unwrap(), "%0");
+        for id in ["", "%", "12", "@1", "%1;reboot", "%1 ", "%$(reboot)", "%-1"] {
+            assert!(is_failure(&checked_id(id, '%').unwrap_err()), "{id:?}");
+        }
     }
 
     #[test]
