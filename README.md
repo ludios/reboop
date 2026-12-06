@@ -27,7 +27,8 @@ Reboots NixOS machines over SSH, carefully:
 1. Checks that the machine is okay to reboot: see [What makes reboop refuse](#what-makes-reboop-refuse).
 2. If there's a LUKS device beneath `/` (only one is supported), checks that:
    - the stored password still opens it;
-   - if the initrd takes static IPv4 addresses (`ip=`), one of them is the machine's `ipv4`.
+   - if the initrd takes static IPv4 addresses (`ip=`), one of them is the machine's `ipv4`;
+   - ssh will accept the initrd's host key, which the boot loader copies into the initrd from the machine (`boot.initrd.secrets`, as `boot.initrd.network.ssh.hostKeys` sets it). If it won't, reboop shows the initrd's keys as known_hosts lines.
 3. Stops the machine's `stop_services` (e.g. PostgreSQL), in order, each along with the active units that would start it again (its `TriggeredBy=`, such as socket and timer units). Then it checks again (apart from load and network traffic, which stopping services changes), saves what's in tmux, and reboots.
    - If a `systemctl stop` fails, or the machine is no longer okay to reboot, reboop doesn't reboot. It lists the units that it stopped, and leaves them stopped. The service whose stop failed, and the units that trigger it, may be stopped too.
 4. Unlocks LUKS, if there is any, by SSHing into the systemd initrd.
