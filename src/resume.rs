@@ -703,7 +703,10 @@ fn stop_servers(session: &mut Session, capture: &Capture, printer: &mut Printer)
         );
         let output = session.run(&script, STOP_TIMEOUT + QUICK)?;
         if output.status != 0 {
-            bail!("{} (pid {}) didn't exit within {}s", server.name(), server.pid, STOP_TIMEOUT.as_secs());
+            // What kept kill-server from being sent, if anything did
+            let said = output.stderr_text();
+            let why = if said.trim().is_empty() { String::new() } else { format!(": {}", said.trim()) };
+            bail!("{} (pid {}) didn't exit within {}s{why}", server.name(), server.pid, STOP_TIMEOUT.as_secs());
         }
         printer.line(&format!("tmux: {}: stopped {}", server.user, server.socket));
     }
