@@ -582,12 +582,41 @@ fn pane_running(line: &PaneLine, facts: Option<&ProcessFacts>) -> Result<(Runnin
     Ok((unknown(), line.path.clone()))
 }
 
-/// The [`ProcessFacts`] about each live pane's process among `lines`, by
-/// pid: its children, its terminal's foreground process group if that's
-/// theirs, and the records that [`PICK_RECORDS`] picks from the zsh-spy
-/// archive (hist.*.jsonl) that it holds open, if any, read through its fd
-/// (so that one in another mount namespace is found).
-fn process_facts(session: &mut Session, lines: &[PaneLine]) -> Result<HashMap<u32, ProcessFacts>> {
+/// From `ps` (the lines of `ps -e -o pid=,ppid=,pgid=,tpgid=,comm=`), about
+/// the processes `pids`: each one's terminal's foreground process group (-1
+/// without a terminal), and each one's children, as process group and name.
+/// Each of `pids` has to be a child of the process `server`, as the process
+/// of a pane is of its tmux server: a server names its panes' pids, and
+/// reboop reads what those processes hold open.
+fn pane_processes(ps: &str, pids: &BTreeSet<u32>, server: u32) -> Result<(HashMap<u32, i32>, HashMap<u32, Vec<(i32, String)>>)> {
+    let mut foregrounds = HashMap::new();
+    let mut children: HashMap<u32, Vec<(i32, String)>> = HashMap::new();
+    for line in ps.lines() {
+        let context = || format!("unexpected ps line {line:?}");
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        ensure!(fields.len() >= 5, context());
+        let pid: u32 = fields[0].parse().with_context(context)?;
+        let ppid: u32 = fields[1].parse().with_context(context)?;
+        let group: i32 = fields[2].parse().with_context(context)?;
+        let foreground: i32 = fields[3].parse().with_context(context)?;
+        if pids.contains(&pid) {
+            ensure!(ppid == server, "tmux gives pid {pid} as a pane's, but that process isn't the server's child (its parent is pid {ppid})");
+            foregrounds.insert(pid, foreground);
+        }
+        if pids.contains(&ppid) {
+            children.entry(ppid).or_default().push((group, fields[4..].join(" ")));
+        }
+    }
+    Ok((foregrounds, children))
+}
+
+/// The [`ProcessFacts`] about each live pane's process among `lines` (the
+/// panes of the tmux server with pid `server`), by pid: its children, its
+/// terminal's foreground process group if that's theirs, and the records
+/// that [`PICK_RECORDS`] picks from the zsh-spy archive (hist.*.jsonl) that
+/// it holds open, if any, read through its fd (so that one in another mount
+/// namespace is found).
+fn process_facts(session: &mut Session, server: u32, lines: &[PaneLine]) -> Result<HashMap<u32, ProcessFacts>> {
     // Once each: a window linked into several sessions lists its panes once per session.
     let pids: BTreeSet<u32> = lines.iter().filter(|line| !line.dead).map(|line| line.pid).collect();
     let mut facts = HashMap::new();
@@ -596,24 +625,7 @@ fn process_facts(session: &mut Session, lines: &[PaneLine]) -> Result<HashMap<u3
     }
     // All at once, so that a child's process group and its parent's
     // terminal's foreground one are from the same moment
-    let mut foregrounds: HashMap<u32, i32> = HashMap::new();
-    let mut children: HashMap<u32, Vec<(i32, String)>> = HashMap::new();
-    for line in session.run_ok("ps -e -o pid=,ppid=,pgid=,tpgid=,comm=", QUICK)?.lines() {
-        let context = || format!("unexpected ps line {line:?}");
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        ensure!(fields.len() >= 5, context());
-        let pid: u32 = fields[0].parse().with_context(context)?;
-        let ppid: u32 = fields[1].parse().with_context(context)?;
-        let group: i32 = fields[2].parse().with_context(context)?;
-        // -1 without a terminal
-        let foreground: i32 = fields[3].parse().with_context(context)?;
-        if pids.contains(&pid) {
-            foregrounds.insert(pid, foreground);
-        }
-        if pids.contains(&ppid) {
-            children.entry(ppid).or_default().push((group, fields[4..].join(" ")));
-        }
-    }
+    let (foregrounds, mut children) = pane_processes(&session.run_ok("ps -e -o pid=,ppid=,pgid=,tpgid=,comm=", QUICK)?, &pids, server)?;
     // A line per pid: the pid, and the base64 of its archive's records that
     // matter, or "-" without an archive
     let script = format!(
@@ -705,11 +717,11 @@ fn assemble(lines: Vec<PaneLine>, runnings: Vec<(Running, String)>, mountpoints:
     sessions
 }
 
-/// The sessions in a server, given its `listing` by `tmux list-panes -a`
-/// (see [`PANE_FIELDS`]).
-fn list_sessions(session: &mut Session, listing: &str) -> Result<Vec<TmuxSession>> {
+/// The sessions in the server with pid `server`, given its `listing` by
+/// `tmux list-panes -a` (see [`PANE_FIELDS`]).
+fn list_sessions(session: &mut Session, server: u32, listing: &str) -> Result<Vec<TmuxSession>> {
     let lines: Vec<PaneLine> = listing.lines().map(parse_pane_line).collect::<Result<_>>()?;
-    let facts = process_facts(session, &lines)?;
+    let facts = process_facts(session, server, &lines)?;
     let runnings: Vec<(Running, String)> = lines.iter().map(|line| pane_running(line, facts.get(&line.pid))).collect::<Result<_>>()?;
     let cwds: Vec<&str> = runnings.iter().map(|(_, cwd)| cwd.as_str()).collect();
     let mountpoints = mountpoints(session, &cwds)?;
@@ -776,7 +788,7 @@ client list-panes -a -F {}"#,
     let umask = (!umask.is_empty()).then(|| umask.to_string());
     let mut server = Server { user: user.into(), socket, pid, umask, sessions: vec![], error: None };
     let listed = match output.status {
-        0 => list_sessions(session, rest),
+        0 => list_sessions(session, pid, rest),
         3 => Err(anyhow!("{}", rest.trim_end())),
         status => Err(anyhow!("tmux exited with status {status}: {}", output.stderr_text())),
     };
@@ -1020,6 +1032,17 @@ pub(crate) mod tests {
         assert_eq!(parse_ss(output).unwrap(), [("/tmp/tmux-1000/default".to_string(), 1769201), ("/tmp/with space/sock".to_string(), 99)]);
         assert_eq!(parse_ss("").unwrap(), []);
         assert!(parse_ss("u_str LISTEN 0 128 /tmp/sock users:((\"tmux: server\",pid=99,fd=6))\n").is_err());
+    }
+
+    #[test]
+    fn pane_processes_are_the_servers_children() {
+        let ps = "  100     1   100    -1 tmux: server\n  200   100   200   300 zsh\n  300   200   300   300 sleep\n  400     1   400    -1 zsh\n";
+        let (foregrounds, children) = pane_processes(ps, &BTreeSet::from([200]), 100).unwrap();
+        assert_eq!(foregrounds, HashMap::from([(200, 300)]));
+        assert_eq!(children, HashMap::from([(200, vec![(300, "sleep".to_string())])]));
+        // A pid that the server names without being its parent
+        let error = pane_processes(ps, &BTreeSet::from([200, 400]), 100).unwrap_err();
+        assert_eq!(error.to_string(), "tmux gives pid 400 as a pane's, but that process isn't the server's child (its parent is pid 1)");
     }
 
     #[test]
