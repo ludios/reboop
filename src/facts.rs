@@ -235,16 +235,15 @@ pub fn systems(session: &mut Session) -> Result<Systems> {
     Ok(Systems { current, booted, running_kernel, running_kernel_built_at, default, default_kernel, running_parts, default_parts })
 }
 
-/// How long [`rebuild`] may spend in all on looking for what nixos-rebuild
-/// would build and evaluating the configuration.  Most machines take
-/// seconds, but on an overloaded machine, or one that reads nixpkgs from a
-/// slow disk with a cold page cache, an evaluation can take minutes, which
-/// would hold up the check.
+/// How long [`rebuild`]'s script may run before SIGTERM stops it.  Most
+/// machines need seconds, but on an overloaded machine, or one that reads
+/// nixpkgs from a slow disk with a cold page cache, an evaluation can take
+/// minutes, which would hold up the check.
 const REBUILD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a nix-instantiate gets to exit after [`REBUILD_TIMEOUT`]'s
-/// SIGTERM, before SIGKILL.
-const EVAL_KILL_AFTER: Duration = Duration::from_secs(5);
+/// How long [`rebuild`]'s script and the commands it runs get to exit after
+/// [`REBUILD_TIMEOUT`]'s SIGTERM, before SIGKILL.
+const REBUILD_KILL_AFTER: Duration = Duration::from_secs(5);
 
 /// What went wrong according to an `error` that Nix printed: what follows
 /// "error:" on its last line that starts with that (none if nothing does,
@@ -293,10 +292,16 @@ impl Rebuild {
     }
 }
 
-/// Parses the output of [`rebuild`]'s script (`stdout` and `stderr`), given
-/// the system profile's toplevel, `profile`.  Fails only on output that the
-/// script doesn't print.
-fn parse_rebuild(stdout: &str, stderr: &str, profile: &str) -> Result<Rebuild> {
+/// Parses the outcome of [`rebuild`]'s command: its exit `status`, `stdout`
+/// and `stderr`, given the system profile's toplevel, `profile`.  Fails
+/// only on a status or output that the command doesn't give.
+fn parse_rebuild(status: i32, stdout: &str, stderr: &str, profile: &str) -> Result<Rebuild> {
+    // timeout's, after SIGTERM, or after SIGKILL if the script outlived that
+    if status == 124 || status == 137 {
+        let nix_path = stdout.split_once('\n').map(|(nix_path, _)| nix_path.to_string());
+        return Ok(Rebuild::Failed { error: format!("took longer than {} s", REBUILD_TIMEOUT.as_secs()), nix_path });
+    }
+    ensure!(status == 0, "the evaluation script exited with status {status}: {stderr}");
     let context = || format!("unexpected output from the evaluation script: {stdout:?}");
     let (nix_path, rest) = stdout.split_once('\n').ok_or_else(|| anyhow!(context()))?;
     let nix_path = nix_path.to_string();
@@ -305,7 +310,7 @@ fn parse_rebuild(stdout: &str, stderr: &str, profile: &str) -> Result<Rebuild> {
         return Ok(failed(format!("not supported: nixos-rebuild would build {} rather than <nixpkgs/nixos>", entry.trim_end())));
     }
     if let Some(entry) = rest.strip_prefix("unsure ") {
-        let error = format!("couldn't tell whether nixos-rebuild would build {}: looking for it failed, or took over {} s", entry.trim_end(), REBUILD_TIMEOUT.as_secs());
+        let error = format!("couldn't tell whether nixos-rebuild would build {}: looking for it failed", entry.trim_end());
         return Ok(failed(error));
     }
     if nix_path.is_empty() {
@@ -318,9 +323,8 @@ fn parse_rebuild(stdout: &str, stderr: &str, profile: &str) -> Result<Rebuild> {
     let [status, seconds] = numbers[..] else { bail!(context()) };
     let evaluated = match status {
         0 => store_path(output).map_err(|error| format!("{error:#}")),
-        124 => Err(format!("took longer than {} s", REBUILD_TIMEOUT.as_secs())),
-        // From timeout's SIGKILL or the OOM killer's
-        137 => Err(format!("killed after {seconds} s (out of memory, or stuck past the timeout)")),
+        // Not timeout's SIGKILL, which would have stopped the script too
+        137 => Err(format!("killed after {seconds} s, probably by the OOM killer")),
         _ if !stderr.is_empty() => Err(stderr.to_string()),
         _ => Err(format!("nix-instantiate exited with status {status}")),
     };
@@ -337,44 +341,43 @@ fn parse_rebuild(stdout: &str, stderr: &str, profile: &str) -> Result<Rebuild> {
 /// derivation, which an eval would build if its .drv exists.  Only the
 /// default way of building is supported: `<nixpkgs/nixos>`, with
 /// nixos-config from NIX_PATH.  The evaluation is niced, and the OOM
-/// killer's first pick.  Whatever goes wrong, even with the session, is
-/// [`Rebuild::Failed`], so that it can't cost the other facts.
+/// killer's first pick.  Looking for what nixos-rebuild would build and the
+/// evaluation get [`REBUILD_TIMEOUT`] in all.  Whatever goes wrong, even
+/// with the session, is [`Rebuild::Failed`], so that it can't cost the other
+/// facts.
 pub fn rebuild(session: &mut Session, profile: &str) -> Rebuild {
     // Prints NIX_PATH on a line, then "unsupported X" if nixos-rebuild would
     // build X (in nixos-rebuild-ng's order of preference), or "unsure X" if
     // looking for X failed (other than by not finding it, which is status 1;
     // a URL in NIX_PATH gets fetched); or nothing more if NIX_PATH is empty;
-    // or else "exit STATUS SECONDS", with the seconds since the lookup
-    // started, and what the evaluation printed, which is the toplevel if it
-    // worked.  The evaluation gets what's left of the timeout, but at least
-    // 1 s, because timeout takes 0 to mean no limit.  The evaluation's
-    // timeout isn't niced, so that it fires on time on a busy machine.
-    let script = format!(
-        r#"printf '%s\n' "$NIX_PATH"
-start=$(date +%s)
+    // or else "exit STATUS SECONDS" and what the evaluation printed, which is
+    // the toplevel if it worked.  The trap keeps the script from exiting on
+    // timeout's SIGTERM before the command it runs, so that timeout waits for
+    // that command, and SIGKILLs it if it takes too long to exit.
+    let script = r#"trap 'exit 143' TERM
+printf '%s\n' "$NIX_PATH"
 if test -e /etc/nixos/flake.nix; then
     echo 'unsupported /etc/nixos/flake.nix'
-elif nixos_system=$(timeout --kill-after={kill_after} {timeout} nix-instantiate --eval --find-file nixos-system 2>/dev/null); then
+elif nixos_system=$(nix-instantiate --eval --find-file nixos-system 2>/dev/null); then
     echo "unsupported <nixos-system> ($nixos_system)"
 elif test $? != 1; then
     echo 'unsure <nixos-system>'
 elif test -e /etc/nixos/system.nix; then
     echo 'unsupported /etc/nixos/system.nix'
 elif test -n "$NIX_PATH"; then
-    left=$(({timeout} - ($(date +%s) - start)))
-    toplevel=$(timeout --kill-after={kill_after} $((left > 1 ? left : 1)) choom -n 1000 -- nice -n 19 nix-instantiate --eval --raw --option allow-import-from-derivation false -A config.system.build.toplevel.outPath '<nixpkgs/nixos>')
+    start=$(date +%s)
+    toplevel=$(choom -n 1000 -- nice -n 19 nix-instantiate --eval --raw --option allow-import-from-derivation false -A config.system.build.toplevel.outPath '<nixpkgs/nixos>')
     status=$?
     printf 'exit %d %d\n%s' "$status" "$(($(date +%s) - start))" "$toplevel"
-fi"#,
-        kill_after = EVAL_KILL_AFTER.as_secs(),
-        timeout = REBUILD_TIMEOUT.as_secs()
-    );
-    // Past the timeout and the kill, with time to spare for the rest of the
-    // script, since a command that outlives the session's timeout breaks the
-    // session.
-    let rebuild = session.run(&script, REBUILD_TIMEOUT + EVAL_KILL_AFTER + QUICK).and_then(|output| {
-        ensure!(output.status == 0, "the evaluation script exited with status {}: {}", output.status, output.stderr_text());
-        parse_rebuild(&output.stdout_text(), &output.stderr_text(), profile)
+fi"#;
+    // timeout signals its whole process group, which holds the script and
+    // every command it runs.  timeout itself isn't niced, so that it acts in
+    // time on a busy machine.
+    let command = format!("timeout --kill-after={} {} /bin/sh -c {}", REBUILD_KILL_AFTER.as_secs(), REBUILD_TIMEOUT.as_secs(), shell_quote(script));
+    // Past the timeout and the kill, since a command that outlives the
+    // session's timeout breaks the session.
+    let rebuild = session.run(&command, REBUILD_TIMEOUT + REBUILD_KILL_AFTER + QUICK).and_then(|output| {
+        parse_rebuild(output.status, &output.stdout_text(), &output.stderr_text(), profile)
     });
     rebuild.unwrap_or_else(|error| Rebuild::Failed { error: format!("{error:#}"), nix_path: None })
 }
@@ -773,23 +776,25 @@ mod tests {
         let profile = format!("/nix/store/{}-nixos-system-one-26.05", "a".repeat(32));
         let other = format!("/nix/store/{}-nixos-system-one-26.05", "b".repeat(32));
         let nix_path = "nixpkgs=/var/nixpkgs:nixos-config=/etc/nixos/configuration.nix";
-        let parse = |stdout: &str, stderr: &str| parse_rebuild(stdout, stderr, &profile).unwrap();
-        let garbage = |stdout: &str| parse_rebuild(stdout, "", &profile).is_err();
+        let parse = |stdout: &str, stderr: &str| parse_rebuild(0, stdout, stderr, &profile).unwrap();
+        let garbage = |stdout: &str| parse_rebuild(0, stdout, "", &profile).is_err();
         let failed = |error: &str| Rebuild::Failed { error: error.into(), nix_path: Some(nix_path.into()) };
         assert_eq!(parse(&format!("{nix_path}\nexit 0 2\n{profile}"), "warning: x"), Rebuild::Fresh { toplevel: profile.clone(), nix_path: nix_path.into() });
         assert_eq!(parse(&format!("{nix_path}\nexit 0 2\n{other}"), ""), Rebuild::Stale { toplevel: other.clone(), nix_path: nix_path.into() });
         assert_eq!(parse(&format!("{nix_path}\nexit 0 2\n{other}/bin"), ""), failed(&format!("not a store path: \"{other}/bin\"")));
         assert_eq!(parse(&format!("{nix_path}\nexit 1 2\n"), "error: attribute 'config' missing"), failed("error: attribute 'config' missing"));
         assert_eq!(parse(&format!("{nix_path}\nexit 127 0\n"), ""), failed("nix-instantiate exited with status 127"));
-        assert_eq!(parse(&format!("{nix_path}\nexit 124 30\n"), "x"), failed("took longer than 30 s"));
-        assert_eq!(parse(&format!("{nix_path}\nexit 137 12\n"), ""), failed("killed after 12 s (out of memory, or stuck past the timeout)"));
+        assert_eq!(parse(&format!("{nix_path}\nexit 137 12\n"), ""), failed("killed after 12 s, probably by the OOM killer"));
+        assert_eq!(parse_rebuild(124, &format!("{nix_path}\n"), "x", &profile).unwrap(), failed("took longer than 30 s"));
+        assert_eq!(parse_rebuild(137, "", "", &profile).unwrap(), Rebuild::Failed { error: "took longer than 30 s".into(), nix_path: None });
+        assert!(parse_rebuild(1, &format!("{nix_path}\n"), "", &profile).is_err());
         assert_eq!(
             parse(&format!("{nix_path}\nunsupported <nixos-system> (/etc/nixos-system)\n"), ""),
             failed("not supported: nixos-rebuild would build <nixos-system> (/etc/nixos-system) rather than <nixpkgs/nixos>")
         );
         assert_eq!(
             parse(&format!("{nix_path}\nunsure <nixos-system>\n"), ""),
-            failed("couldn't tell whether nixos-rebuild would build <nixos-system>: looking for it failed, or took over 30 s")
+            failed("couldn't tell whether nixos-rebuild would build <nixos-system>: looking for it failed")
         );
         assert_eq!(parse("\n", ""), Rebuild::Failed { error: "NIX_PATH is empty".into(), nix_path: Some("".into()) });
         assert!(garbage("\nexit 0 2\n"));
