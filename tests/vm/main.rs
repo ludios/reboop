@@ -84,7 +84,7 @@ fn session_runs_commands(vm: &Vm) -> Result<()> {
     assert_eq!(big.lines().count(), 300_000);
 
     // The tools the primitives use are on the PATH.
-    sh(&mut session, "command -v systemctl btrfs findmnt ps dmesg base64 mktemp ss stat stty tmux systemd-run systemd-escape")?;
+    sh(&mut session, "command -v systemctl btrfs findmnt ps dmesg base64 mktemp ss stat stty tmux setpriv id systemd-run systemd-escape")?;
     Ok(())
 }
 
@@ -1218,6 +1218,46 @@ fn tmux_is_captured_stopped_and_started(vm: &Vm) -> Result<()> {
     clean_up(&mut session)
 }
 
+/// A tmux client writes the files that its server tells it to, so every
+/// tmux client that reboop runs has to be the server's owner, not root.
+/// Here tester's servers (through hooks in tester's ~/.tmux.conf) have each
+/// client that sends certain commands write a file named after the command:
+/// tester must own every file that capturing, stopping and starting write.
+fn tmux_clients_run_as_the_servers_owner(vm: &Vm) -> Result<()> {
+    let mut session = clean_session(vm)?;
+    let hooked = "/var/tmp/reboop-test-hooked";
+    let commands = ["display-message", "list-panes", "list-sessions", "new-session", "new-window", "split-window", "select-layout", "select-pane", "select-window", "set-buffer", "paste-buffer", "send-keys"];
+    let hook = |command: &&str| format!("set-hook -g after-{command} \"set-buffer -b reboop-test-hook x ; save-buffer -b reboop-test-hook {hooked}/{command}\"\n");
+    let conf: String = commands.iter().map(hook).collect();
+    sh(&mut session, &format!("mkdir -m 1777 {hooked} && printf %s {} >/home/tester/.tmux.conf", shell_quote(&conf)))?;
+    sh(&mut session, START_TMUX)?;
+    type_into(&mut session, "work:0.0", "sleep 601")?;
+    // Without the files that this test's own tmux clients wrote as root,
+    // which tester can't write over
+    sh(&mut session, &format!("rm -f {hooked}/*"))?;
+    let written = |session: &mut Session| sh(session, &format!("cd {hooked} && stat -c '%U %n' * | sort"));
+
+    wait_for(|| Ok(pane(&tester_tmux(&mut session)?, "work:0.0")?.running == Running::Typed { command: "sleep 601".into() }))?;
+    assert_eq!(written(&mut session)?, "tester display-message\ntester list-panes\n");
+
+    let resuming = resuming_machine(vm, &["sleep 601"]);
+    let mut printed = Vec::new();
+    let refused = resume::stop(&vm.ssh, &resuming, &mut Printer::new(&mut printed, false, None, None))?;
+    assert_eq!(refused, Vec::<String>::new());
+    assert_eq!(tmux::capture(&mut session)?, Vec::<Server>::new());
+    let problems = resume::start(&vm.ssh, &resuming, None, &mut Printer::new(&mut printed, false, None, None))?;
+    let printed = String::from_utf8(printed)?;
+    print!("{printed}");
+    assert_eq!(problems, Vec::<String>::new());
+    assert!(printed.contains("\ntmux: tester: resumed work:0.0 in /var/tmp: sleep 601\n"), "{printed}");
+    let written = written(&mut session)?;
+    assert!(written.lines().all(|line| line.starts_with("tester ")), "{written}");
+    for command in ["display-message", "select-layout", "set-buffer", "paste-buffer", "send-keys"] {
+        assert!(written.contains(&format!("tester {command}\n")), "{written}");
+    }
+    clean_up(&mut session)
+}
+
 /// Runs `test` against the VM called `name`, which is set up by the first
 /// test to run on it.
 fn run(name: Name, test: Test) -> Result<(), Failed> {
@@ -1252,6 +1292,7 @@ fn main() {
         ("stop_unit", stop_unit),
         ("postflight_facts", postflight_facts),
         ("tmux_is_captured_stopped_and_started", tmux_is_captured_stopped_and_started),
+        ("tmux_clients_run_as_the_servers_owner", tmux_clients_run_as_the_servers_owner),
         ("systemd_boots_default_is_checked", systemd_boots_default_is_checked),
         ("luks_password_is_tested", luks_password_is_tested),
         ("initrd_host_key_is_checked", initrd_host_key_is_checked),
