@@ -64,6 +64,7 @@ Whether `nixos-rebuild switch` or `boot` would change the system profile. `bounc
 
 - reboop finds that out by evaluating the toplevel of `<nixpkgs/nixos>`, with `nixos-config` from the machine's NIX_PATH (`nix.nixPath`). If `/etc/nixos/flake.nix` exists, this evaluation fails (shown as `?`), which doesn't make reboop refuse. A flake elsewhere isn't noticed.
 - The evaluation builds nothing, but it downloads the sources that the configuration fetches, like a rebuild would, and it can take a GB or more of the machine's RAM.
+- reboop gives up on the evaluation after 30 seconds (shown as `?`), so that an overloaded machine or a slow disk doesn't hold up `check` or `bounce`.
 - `"check_rebuild": false` turns it off.
 
 In the RAM (GiB) column, where the installed RAM goes, as four numbers in GiB, like `64 - 1 - 0.4 - 1.2`: the installed RAM, and then what each of three things keeps of it. What's left is the total usable RAM (`/proc/meminfo`'s MemTotal), 61.4 GiB in this example. Each number is rounded by itself, so subtracting the numbers as shown can give 0.1 or 0.2 more or less than the total usable RAM.
