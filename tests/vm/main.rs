@@ -256,11 +256,16 @@ fn tester_tmux(session: &mut Session) -> Result<Server> {
     }
 }
 
+/// Waits until the shell in pane `target` of tester's tmux is at its prompt.
+fn wait_for_prompt(session: &mut Session, target: &str) -> Result<()> {
+    let ready = format!("stty -F \"$(tmux -S {TESTER_SOCKET} display -p -t {target} -F '#{{pane_tty}}')\" -a | grep -q -- -icanon");
+    wait_for(|| Ok(session.run(&ready, MINUTE)?.status == 0))
+}
+
 /// Types `text` and Enter into pane `target` of tester's tmux, once the
 /// pane's shell is at its prompt.
 fn type_into(session: &mut Session, target: &str, text: &str) -> Result<()> {
-    let ready = format!("stty -F \"$(tmux -S {TESTER_SOCKET} display -p -t {target} -F '#{{pane_tty}}')\" -a | grep -q -- -icanon");
-    wait_for(|| Ok(session.run(&ready, MINUTE)?.status == 0))?;
+    wait_for_prompt(session, target)?;
     sh(session, &format!("tmux -S {TESTER_SOCKET} send-keys -t {target} {} Enter", shell_quote(text))).map(drop)
 }
 
@@ -1279,8 +1284,8 @@ fn tmux_clients_run_as_the_servers_owner(vm: &Vm) -> Result<()> {
 /// user (and root) could have put a server there.
 fn tmux_sockets_that_others_could_take_over_are_refused(vm: &Vm) -> Result<()> {
     let mut session = clean_session(vm)?;
-    // A server of tester's whose socket is in a directory that anyone can
-    // write to isn't listed.
+    // What's in a server of tester's whose socket is in a directory that
+    // anyone can write to isn't listed.
     let open = "/var/tmp/reboop-test-open";
     sh(&mut session, &format!("mkdir -m 777 {open} && systemd-run --quiet --unit=reboop-test-tmux-open -E PATH -p RemainAfterExit=yes --uid=tester tmux -S {open}/socket new-session -d -s open"))?;
     wait_for(|| Ok(!tmux::capture(&mut session)?.is_empty()))?;
@@ -1295,13 +1300,14 @@ fn tmux_sockets_that_others_could_take_over_are_refused(vm: &Vm) -> Result<()> {
     // aren't brought back into it.
     sh(&mut session, START_TMUX)?;
     tester_tmux(&mut session)?;
+    wait_for_prompt(&mut session, "work:0.0")?;
     let machine = resuming_machine(vm, &[]);
     let refused = resume::stop(&vm.ssh, &machine, &mut Printer::new(&mut Vec::new(), false, None, None))?;
     assert_eq!(refused, Vec::<String>::new());
     let (path, _) = resume::pending(&mut session)?.ok_or_else(|| anyhow!("nothing is pending"))?;
     sh(&mut session, &format!("rm -rf /tmp/tmux-1000 && mkdir /tmp/tmux-1000 && tmux -S {TESTER_SOCKET} new-session -d -s theirs"))?;
     let problems = resume::start(&vm.ssh, &machine, None, &mut Printer::new(&mut Vec::new(), false, None, None))?;
-    assert_eq!(problems, [format!("tester's server at {TESTER_SOCKET} couldn't be brought back: not connecting to {TESTER_SOCKET} as tester: {TESTER_SOCKET} belongs to uid 0")]);
+    assert_eq!(problems, [format!("tester's server at {TESTER_SOCKET} couldn't be brought back: tmux list-sessions failed (status 101): not connecting to {TESTER_SOCKET} as tester: {TESTER_SOCKET} belongs to uid 0")]);
     assert_eq!(sh(&mut session, &format!("tmux -S {TESTER_SOCKET} list-sessions -F '#{{session_name}}'"))?, "theirs\n");
     // Nor is a server started for them in a directory that anyone can write
     // to.

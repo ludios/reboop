@@ -733,8 +733,9 @@ pub const REFUSED: i32 = 101;
 /// exist.
 pub const NO_SOCKET: i32 = 102;
 
-/// Shell functions through which reboop runs every tmux client, to put
-/// before the script that calls them.
+/// Shell functions through which reboop runs every tmux client (but the one
+/// that starts a server, which is the user's own: see
+/// [`crate::resume`]), to put before the script that calls them.
 ///
 /// A tmux client does what its server tells it (write a file, read one, run
 /// a command), and a server does what its owner tells it (as with a hook).
@@ -754,6 +755,7 @@ as_user() {
 # by its group and others.  Otherwise, $why is what's wrong.
 only_theirs() {
     ot_dir=$2
+    case $ot_dir in /*) ;; *) why="$ot_dir isn't an absolute path"; return 1;; esac
     while :; do
         ot_stat=$(stat -c '%u %a' -- "$ot_dir") || { why="$ot_dir can't be read"; return 1; }
         ot_owner=${ot_stat% *} ot_mode=${ot_stat#* }
@@ -804,8 +806,9 @@ fn capture_server(session: &mut Session, socket: String, pid: u32) -> Result<Opt
     // status 3.
     let script = format!(
         r#"{CLIENT_FUNCTIONS}
-user=$(stat -c %U /proc/{pid} 2>/dev/null) || {{ echo gone; exit 0; }}
-[ "$user" = UNKNOWN ] && user=$(stat -c %u /proc/{pid})
+owner=$(stat -c '%u %U' /proc/{pid} 2>/dev/null) || {{ echo gone; exit 0; }}
+user=${{owner#* }}
+[ "$user" = UNKNOWN ] && user=${{owner% *}}
 printf '%s %s\n' "$user" "$(sed -n 's/^Umask:[[:space:]]*//p' /proc/{pid}/status 2>/dev/null)"
 answering=$(tmux_as "$user" {socket} display -p '#{{pid}}') || exit $?
 [ "$answering" = {pid} ] || {{ echo "another server (pid $answering) answers at its socket"; exit 3; }}
@@ -1085,20 +1088,28 @@ pub(crate) mod tests {
             std::fs::set_permissions(dir.path().join(name), std::fs::Permissions::from_mode(mode)).unwrap();
         }
         let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("open/socket")).unwrap();
+        // The expectations hold only for a user other than root, under
+        // directories that are that user's or root's.
         let script = format!(
             r#"{CLIENT_FUNCTIONS}
 d={}
+[ "$(id -u)" != 0 ] && only_theirs "$(id -u)" "$d" || {{ echo skipped; exit 0; }}
 only_theirs "$(id -u)" "$d/ours"; echo "ours $? $why"
 only_theirs 4000000000 "$d/ours"; echo "another's $? ${{why%% *}}"
 only_theirs "$(id -u)" "$d/open"; echo "open $? $why"
+only_theirs "$(id -u)" ours; echo "relative $? $why"
 tmux_as "$(id -un)" "$d/ours/absent" kill-server; echo "absent $?"
 tmux_as "$(id -un)" "$d/open/socket" kill-server; echo "refused $?"
 as_user 'no such user' true; echo "nobody $?""#,
             shell_quote(path)
         );
         let output = std::process::Command::new("sh").arg("-c").arg(&script).output().unwrap();
+        if output.stdout == b"skipped\n" {
+            eprintln!("skipped: running as root, or {path} is under a directory that others could replace");
+            return;
+        }
         let expected = format!(
-            "ours 0 \nanother's 1 {path}/ours\nopen 1 others can write to {path}/open, which isn't sticky\nabsent {NO_SOCKET}\nrefused {REFUSED}\nnobody {REFUSED}\n"
+            "ours 0 \nanother's 1 {path}/ours\nopen 1 others can write to {path}/open, which isn't sticky\nrelative 1 ours isn't an absolute path\nabsent {NO_SOCKET}\nrefused {REFUSED}\nnobody {REFUSED}\n"
         );
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected, "{}", String::from_utf8_lossy(&output.stderr));
     }

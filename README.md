@@ -108,7 +108,7 @@ A command runs again from the start, without what was set by hand in the old she
 - A pane whose command reboop can't know, for example because it runs in a shell that has no zsh-spy archive, or because HIST_IGNORE_SPACE hid the line.
 - A pane whose shell has a job that hasn't ended: in the background, stopped with Ctrl-Z, or brought back with `fg`. ([doc/spec.md](doc/spec.md#preflight) describes the one exception, for a job that was stopped with Ctrl-Z and then brought back with `fg`.)
 - A pane whose command's directory is gone.
-- A server that can't be listed, as when its tmux is another version than the machine's, or it's in a container's network namespace, or its socket is where a user other than its owner could put another server in its place, as in a directory that others can write to and that isn't sticky (reboop talks to a tmux server as its owner, never as root, and only at such a socket as nobody else could have taken over).
+- A server that can't be listed, as when its tmux is another version than the machine's, or it's in a container's network namespace, or its socket is where a user other than its owner could put another server in its place, as in a directory that others can write to and that isn't sticky (reboop talks to a tmux server as its owner, so as root only to root's own, and only at a socket that nobody else could have taken over); or its owner's uid doesn't have a user name.
 
 ### Saved captures
 

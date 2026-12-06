@@ -540,14 +540,16 @@ fn restore_panes(session: &mut Session, server: &Server, patterns: &CommandPatte
 /// too.
 fn restore_server(session: &mut Session, server: &Server, patterns: &CommandPatterns, problems: &mut Vec<String>, printer: &mut Printer) -> Result<()> {
     let socket = &server.socket;
-    // The sessions already there, if a server's running at the socket.  A
-    // socket that isn't safe to connect to isn't a place to start one.
+    // The sessions already there, if a server's running at the socket: tmux
+    // fails with status 1 if none answers there.  A socket that isn't safe
+    // to connect to isn't a place to start a server.
     let listed = session.run(&tmux::with_client_functions(&format!("{} list-sessions -F '#{{session_name}}'", client(server))), QUICK)?;
-    let mut existing = match listed.status {
-        0 => Some(listed.stdout_text().lines().map(String::from).collect::<Vec<_>>()),
-        1 | tmux::NO_SOCKET => None,
-        _ => return Err(Failed(listed.stderr_text().trim_end().to_string()).into()),
-    };
+    let mut existing = None;
+    if listed.status == 0 {
+        existing = Some(listed.stdout_text().lines().map(String::from).collect::<Vec<_>>());
+    } else if !matches!(listed.status, 1 | tmux::NO_SOCKET) {
+        return Err(Failed(format!("tmux list-sessions failed (status {}): {}", listed.status, listed.stderr_text().trim_end())).into());
+    }
     let verb = if existing.is_some() { "adding to" } else { "creating" };
     printer.line(&format!("tmux: {}: {verb} {socket}: {}", server.user, server.counts()));
     // The session of each session group whose windows the group's others
