@@ -725,10 +725,11 @@ pub fn is_umask(umask: &str) -> bool {
 /// The start of a shell command line that runs the rest of the line as
 /// `user` (a name, or a numeric uid), with the user's primary group and
 /// supplementary groups.  Every tmux client that reboop runs has to run as
-/// its server's owner, never as root: a tmux client does what its server
-/// tells it (write a file, read one, run a command), and the server does
-/// what its owner tells it (as with a hook), so a client run as root would
-/// let the server's owner do those things as root.
+/// its server's owner (so as root only for root's own server): a tmux
+/// client does what its server tells it (write a file, read one, run a
+/// command), and the server does what its owner tells it (as with a hook),
+/// so a client run as root would let the server's owner do those things as
+/// root.
 pub fn as_user(user: &str) -> String {
     let user = shell_quote(user);
     format!("setpriv --reuid={user} --regid=\"$(id -g -- {user})\" --init-groups --")
@@ -743,15 +744,19 @@ fn capture_server(session: &mut Session, socket: String, pid: u32) -> Result<Opt
     // doesn't show it), then the listing; or what's wrong, with status 3.
     // The tmux clients run as the server's owner (see [`as_user`] for why):
     // with the server process's own uid and gid, so that an owner without a
-    // name will do, and with the owner's supplementary groups (none, if the
-    // owner has no name).
+    // user name will do; with the supplementary groups that the group
+    // database gives the owner, or without any if the owner doesn't have a
+    // user name; and without an environment, as this session's (like
+    // SSH_CONNECTION) is none of the owner's business.  -u, since tmux
+    // otherwise prints "_" for the field separator and for every character
+    // that isn't ASCII to a client whose locale isn't UTF-8.
     let script = format!(
         r#"ids=$(stat -c '%U %u %g' /proc/{pid} 2>/dev/null) || {{ echo gone; exit 0; }}
 set -- $ids
 user=$1 uid=$2 gid=$3 groups=--init-groups
 [ "$user" = UNKNOWN ] && user=$uid groups=--clear-groups
 printf '%s %s\n' "$user" "$(sed -n 's/^Umask:[[:space:]]*//p' /proc/{pid}/status 2>/dev/null)"
-client() {{ setpriv --reuid="$uid" --regid="$gid" "$groups" -- tmux -S {socket} "$@"; }}
+client() {{ setpriv --reuid="$uid" --regid="$gid" "$groups" -- env -i "$(command -v tmux)" -u -S {socket} "$@"; }}
 answering=$(client display -p '#{{pid}}') || exit 2
 [ "$answering" = {pid} ] || {{ echo "another server (pid $answering) answers at its socket"; exit 3; }}
 client list-panes -a -F {}"#,
