@@ -333,6 +333,8 @@ systemctl reset-failed 'reboop-test-*' 2>/dev/null
 # tmux
 loginctl terminate-user tester 2>/dev/null
 pkill -u tester 2>/dev/null
+# Root's tmux server at tester's socket, which a test puts there
+tmux -S /tmp/tmux-1000/default kill-server 2>/dev/null
 rm -rf /tmp/tmux-1000 /home/tester/.local/state/zsh-spy /home/tester/.tmux.conf /var/lib/reboop/tmux
 for m in /mnt/reboop-test-*; do
     [ -d "$m" ] || continue

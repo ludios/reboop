@@ -242,22 +242,21 @@ fn is_failure(error: &anyhow::Error) -> bool {
 }
 
 /// The start of a shell command line that runs a tmux client against the
-/// server at `server`'s socket: as `server`'s user (see [`tmux::as_user`]),
-/// and without an environment, so that none of this session's reaches what
-/// the client makes: a session would get some (like SSH_CONNECTION), and a
-/// pane made through a client that isn't attached gets the client's PATH.
-/// (Sessions are made with -E too, since update-environment would take the
-/// missing DISPLAY and such as reasons to unset the server's in them.)  -u,
-/// since tmux otherwise prints "_" for every character that isn't ASCII
-/// (as in a session's name) to a client whose locale isn't UTF-8.
+/// server at `server`'s socket, as `server`'s user, with `tmux_as`: see
+/// [`tmux::CLIENT_FUNCTIONS`], which the script has to start with.  That
+/// the client runs without an environment also matters for what it makes: a
+/// session would get some of it (like SSH_CONNECTION), and a pane made
+/// through a client that isn't attached gets the client's PATH.  (Sessions
+/// are made with -E too, since update-environment would take the missing
+/// DISPLAY and such as reasons to unset the server's in them.)
 fn client(server: &Server) -> String {
-    format!("{} env -i \"$(command -v tmux)\" -u -S {}", tmux::as_user(&server.user), shell_quote(&server.socket))
+    format!("tmux_as {} {}", shell_quote(&server.user), shell_quote(&server.socket))
 }
 
 /// Runs `tmux ARGS` against `server` (see [`client`]), returning its
-/// output.  A failure of tmux's is a [`Failed`].
+/// output.  A failure of tmux's, or a refusal to run it, is a [`Failed`].
 fn run_tmux(session: &mut Session, server: &Server, args: &str) -> Result<String> {
-    let output = session.run(&format!("{} {args}", client(server)), QUICK)?;
+    let output = session.run(&tmux::with_client_functions(&format!("{} {args}", client(server))), QUICK)?;
     if output.status != 0 {
         return Err(Failed(format!("tmux {} failed: {}", args.split_whitespace().next().unwrap_or_default(), output.stderr_text())).into());
     }
@@ -312,7 +311,9 @@ fn wait_for_mounts(session: &mut Session, printer: &mut Printer) -> Result<bool>
 /// it, or else the one that the unit gives it.  Any directory that's missing
 /// on the way to the socket is made accessible to the user only, with
 /// `umask 077` in a subshell, so that this umask doesn't reach the server
-/// (and through it, its panes).
+/// (and through it, its panes).  The server isn't started in a directory
+/// where someone else could put another in its place (see `only_theirs` in
+/// [`tmux::CLIENT_FUNCTIONS`]).
 fn start_server(session: &mut Session, server: &Server, first: &TmuxSession, cwd: &str) -> Result<()> {
     let socket_dir = server.socket.rsplit_once('/').map_or(".", |(dir, _)| dir);
     let mut set_umask = String::new();
@@ -323,26 +324,28 @@ fn start_server(session: &mut Session, server: &Server, first: &TmuxSession, cwd
         }
         set_umask = format!("umask {umask} && ");
     }
-    let script = format!(
-        "(umask 077 && mkdir -p {}) && {set_umask}exec tmux -S {} new-session -d -s {} -x {STAGING_SIZE} -y {STAGING_SIZE} -c {}",
-        shell_quote(socket_dir),
-        shell_quote(&server.socket),
+    let script = tmux::with_client_functions(&format!(
+        "(umask 077 && mkdir -p {dir}) || exit 1
+only_theirs \"$(id -u)\" \"$(realpath -- {dir})\" || {{ echo \"not starting tmux at \"{socket}\": $why\" >&2; exit 1; }}
+{set_umask}exec tmux -S {socket} new-session -d -s {} -x {STAGING_SIZE} -y {STAGING_SIZE} -c {}",
         format_quote(&first.name),
-        format_quote(cwd)
-    );
+        format_quote(cwd),
+        dir = shell_quote(socket_dir),
+        socket = shell_quote(&server.socket)
+    ));
     let unit = format!("reboop-tmux-$(systemd-escape -- {})-$(date +%s%N)", shell_quote(&server.user));
     let description = format!("reboop: {}'s tmux server at {}", server.user, server.socket);
-    // systemd-run would otherwise expand $VARIABLEs in the command line
-    let start = format!(
+    // systemd-run would otherwise expand $VARIABLEs in the command line.
+    // The last try says on stderr why the server doesn't answer.
+    let start = tmux::with_client_functions(&format!(
         "unit={unit} && systemd-run --quiet --unit=\"$unit\" --uid={} -p PAMName=login --expand-environment=no --description={} /bin/sh -c {} || exit 1
-i=0; until {} has-session -t {} 2>/dev/null; do i=$((i + 1)); [ $i -ge {} ] && {{ systemctl status --no-pager \"$unit\" 2>&1; exit 1; }}; sleep 0.2; done",
+i=0; until {has_session} 2>/dev/null; do i=$((i + 1)); [ $i -ge {} ] && {{ {has_session}; systemctl status --no-pager \"$unit\" 2>&1; exit 1; }}; sleep 0.2; done",
         shell_quote(&server.user),
         shell_quote(&description),
         shell_quote(&script),
-        client(server),
-        shell_quote(&format!("={}", first.name)),
-        SERVER_TIMEOUT.as_millis() / 200
-    );
+        SERVER_TIMEOUT.as_millis() / 200,
+        has_session = format!("{} has-session -t {}", client(server), shell_quote(&format!("={}", first.name)))
+    ));
     let output = session.run(&start, SERVER_TIMEOUT + QUICK)?;
     if output.status != 0 {
         return Err(Failed(format!("the server didn't start: {}\n{}", output.stderr_text(), output.stdout_text().trim_end())).into());
@@ -432,7 +435,7 @@ enum NotReady {
 /// child's, is the terminal's foreground one), reading in non-canonical
 /// mode, as a line editor does.  The pane's pid and terminal are the
 /// server's word, so the pid has to be a number, and the terminal is opened
-/// as `server`'s user (see [`tmux::as_user`]).
+/// as `server`'s user (with `as_user` of [`tmux::CLIENT_FUNCTIONS`]).
 fn check_pane(session: &mut Session, server: &Server, pane_id: &str, pane: &Pane, prompt: bool) -> Result<Result<(), NotReady>> {
     let script = format!(
         r#"set -- $({client} display -p -t {pane_id} -F '#{{pane_pid}} #{{pane_tty}}' 2>/dev/null)
@@ -441,7 +444,7 @@ pid=$1 tty=$2
 case $pid in *[!0-9]*) echo "tmux printed an unexpected pane_pid" >&2; exit 5;; esac
 if [ {} = 1 ]; then
     i=0
-    until [ "$(ps -o tpgid= -p $pid | tr -d ' ')" = "$pid" ] && {as_user} stty -F "$tty" -a 2>/dev/null | grep -q -- '-icanon'; do
+    until [ "$(ps -o tpgid= -p $pid | tr -d ' ')" = "$pid" ] && as_user {user} stty -F "$tty" -a 2>/dev/null | grep -q -- '-icanon'; do
         [ -d /proc/$pid ] || exit 1
         i=$((i + 1)); [ $i -ge {} ] && exit 2; sleep 0.1
     done
@@ -454,10 +457,10 @@ m=$(findmnt -T {cwd} -n -o TARGET 2>/dev/null | head -n1)
         PROMPT_TIMEOUT.as_millis() / 100,
         shell_quote(&pane.mountpoint),
         client = client(server),
-        as_user = tmux::as_user(&server.user),
+        user = shell_quote(&server.user),
         cwd = shell_quote(&pane.cwd)
     );
-    let output = session.run(&script, PROMPT_TIMEOUT + QUICK)?;
+    let output = session.run(&tmux::with_client_functions(&script), PROMPT_TIMEOUT + QUICK)?;
     Ok(match output.status {
         0 => Ok(()),
         1 => Err(NotReady::Gone),
@@ -516,7 +519,7 @@ fn restore_panes(session: &mut Session, server: &Server, patterns: &CommandPatte
             Running::Started { command } => format!("printf '%s\\n' {} | {client} source-file -", shell_quote(&format!("respawn-pane -k -t {pane_id} {command}"))),
             _ => unreachable!("only typed and started commands are resumable"),
         };
-        let output = session.run(&run, QUICK)?;
+        let output = session.run(&tmux::with_client_functions(&run), QUICK)?;
         if output.status == 0 {
             printer.line(&format!("tmux: {}: resumed {place}: {command}", server.user));
         } else {
@@ -533,11 +536,13 @@ fn restore_panes(session: &mut Session, server: &Server, patterns: &CommandPatte
 /// too.
 fn restore_server(session: &mut Session, server: &Server, patterns: &CommandPatterns, problems: &mut Vec<String>, printer: &mut Printer) -> Result<()> {
     let socket = &server.socket;
-    // The sessions already there, if a server's running at the socket
-    let mut existing = match run_tmux(session, server, "list-sessions -F '#{session_name}'") {
-        Ok(names) => Some(names.lines().map(String::from).collect::<Vec<_>>()),
-        Err(error) if is_failure(&error) => None,
-        Err(error) => return Err(error),
+    // The sessions already there, if a server's running at the socket.  A
+    // socket that isn't safe to connect to isn't a place to start one.
+    let listed = session.run(&tmux::with_client_functions(&format!("{} list-sessions -F '#{{session_name}}'", client(server))), QUICK)?;
+    let mut existing = match listed.status {
+        0 => Some(listed.stdout_text().lines().map(String::from).collect::<Vec<_>>()),
+        1 | tmux::NO_SOCKET => None,
+        _ => return Err(Failed(listed.stderr_text().trim_end().to_string()).into()),
     };
     let verb = if existing.is_some() { "adding to" } else { "creating" };
     printer.line(&format!("tmux: {}: {verb} {socket}: {}", server.user, server.counts()));
@@ -703,7 +708,7 @@ fn stop_servers(session: &mut Session, capture: &Capture, printer: &mut Printer)
             server.pid,
             STOP_TIMEOUT.as_millis() / 100
         );
-        let output = session.run(&script, STOP_TIMEOUT + QUICK)?;
+        let output = session.run(&tmux::with_client_functions(&script), STOP_TIMEOUT + QUICK)?;
         if output.status != 0 {
             // What kept kill-server from being sent, if anything did
             let said = output.stderr_text();

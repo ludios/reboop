@@ -734,17 +734,72 @@ pub fn is_umask(umask: &str) -> bool {
     (1..=4).contains(&umask.len()) && umask.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
 }
 
-/// The start of a shell command line that runs the rest of the line as
-/// `user` (a name, or a numeric uid), with the user's primary group and
-/// supplementary groups.  Every tmux client that reboop runs has to run as
-/// its server's owner (so as root only for root's own server): a tmux
-/// client does what its server tells it (write a file, read one, run a
-/// command), and the server does what its owner tells it (as with a hook),
-/// so a client run as root would let the server's owner do those things as
-/// root.
-pub fn as_user(user: &str) -> String {
-    let user = shell_quote(user);
-    format!("setpriv --reuid={user} --regid=\"$(id -g -- {user})\" --init-groups --")
+/// The exit status of [`CLIENT_FUNCTIONS`]' `as_user` and `tmux_as` when they
+/// refuse to run their command, having said why on stderr.
+pub const REFUSED: i32 = 101;
+
+/// The exit status of [`CLIENT_FUNCTIONS`]' `tmux_as` when the socket doesn't
+/// exist.
+pub const NO_SOCKET: i32 = 102;
+
+/// Shell functions through which reboop runs every tmux client, to put
+/// before the script that calls them.
+///
+/// A tmux client does what its server tells it (write a file, read one, run
+/// a command), and a server does what its owner tells it (as with a hook).
+/// So a client has to run as someone who could have done those things
+/// anyway: as the user whose server it is, and only if nobody else could
+/// have put another server in its place.  `tmux_as` sees to both.
+pub const CLIENT_FUNCTIONS: &str = r#"# as_user USER COMMAND...: runs COMMAND as USER (a user name), with USER's
+# primary group and supplementary groups.
+as_user() {
+    au_uid=$(id -u -- "$1" 2>/dev/null) && au_gid=$(id -g -- "$1" 2>/dev/null) || { echo "$1 isn't a user on this machine" >&2; return 101; }
+    shift
+    setpriv --reuid="$au_uid" --regid="$au_gid" --init-groups -- "$@"
+}
+# only_theirs UID DIR: whether nobody but root and the user with uid UID can
+# replace the directory DIR (a real path), or a directory on the way to it:
+# each of them is root's or the user's, and is either sticky or not writable
+# by its group and others.  Otherwise, $why is what's wrong.
+only_theirs() {
+    ot_dir=$2
+    while :; do
+        ot_stat=$(stat -c '%u %a' -- "$ot_dir") || { why="$ot_dir can't be read"; return 1; }
+        ot_owner=${ot_stat% *} ot_mode=${ot_stat#* }
+        [ "$ot_owner" = 0 ] || [ "$ot_owner" = "$1" ] || { why="$ot_dir belongs to uid $ot_owner"; return 1; }
+        [ $((0$ot_mode & 01000)) != 0 ] || [ $((0$ot_mode & 022)) = 0 ] || { why="others can write to $ot_dir, which isn't sticky"; return 1; }
+        [ "$ot_dir" = / ] && return 0
+        ot_dir=$(dirname -- "$ot_dir")
+    done
+}
+# tmux_as USER SOCKET ARGS...: runs `tmux -S SOCKET ARGS` as USER (see
+# as_user), if nobody but USER and root could have put the server at SOCKET
+# there: SOCKET, by its real path, is USER's, and only_theirs holds for its
+# directory.  tmux runs without an environment, so that none of this
+# session's (like SSH_CONNECTION) reaches the server or what a client makes
+# in it; and with -u, since to a client whose locale isn't UTF-8, tmux
+# prints "_" for control characters and for every character that isn't
+# ASCII.  Status 102 if SOCKET doesn't exist.
+tmux_as() {
+    ta_user=$1 ta_socket=$2
+    shift 2
+    [ -e "$ta_socket" ] || [ -L "$ta_socket" ] || { echo "$ta_socket doesn't exist" >&2; return 102; }
+    ta_uid=$(id -u -- "$ta_user" 2>/dev/null) || { echo "$ta_user isn't a user on this machine" >&2; return 101; }
+    why=
+    if ! ta_real=$(realpath -- "$ta_socket") || ! ta_owner=$(stat -c %u -- "$ta_real"); then
+        why="it can't be read"
+    elif [ "$ta_owner" != "$ta_uid" ]; then
+        why="$ta_real belongs to uid $ta_owner"
+    else
+        only_theirs "$ta_uid" "$(dirname -- "$ta_real")"
+    fi
+    [ -z "$why" ] || { echo "not connecting to $ta_socket as $ta_user: $why" >&2; return 101; }
+    as_user "$ta_user" env -i "$(command -v tmux)" -u -S "$ta_real" "$@"
+}"#;
+
+/// `script`, with [`CLIENT_FUNCTIONS`] defined before it.
+pub fn with_client_functions(script: &str) -> String {
+    format!("{CLIENT_FUNCTIONS}\n{script}")
 }
 
 /// Lists what's in the tmux server with pid `pid` at `socket`, or returns
@@ -752,26 +807,18 @@ pub fn as_user(user: &str) -> String {
 /// its `error` instead.
 fn capture_server(session: &mut Session, socket: String, pid: u32) -> Result<Option<Server>> {
     let format: Vec<String> = PANE_FIELDS.iter().map(|field| format!("#{{{field}}}")).collect();
-    // A line with the user and the server's umask (nothing, if the kernel
-    // doesn't show it), then the listing; or what's wrong, with status 3.
-    // The tmux clients run as the server's owner (see [`as_user`] for why):
-    // with the server process's own uid and gid, so that an owner without a
-    // user name will do; with the supplementary groups that the group
-    // database gives the owner, or without any if the owner doesn't have a
-    // user name; and without an environment, as this session's (like
-    // SSH_CONNECTION) is none of the owner's business.  -u, since tmux
-    // otherwise prints "_" for the field separator and for every character
-    // that isn't ASCII to a client whose locale isn't UTF-8.
+    // A line with the user (the process's owner: `tmux_as` refuses if the
+    // socket isn't that user's too) and the server's umask (nothing, if
+    // the kernel doesn't show it), then the listing; or what's wrong, with
+    // status 3.
     let script = format!(
-        r#"ids=$(stat -c '%U %u %g' /proc/{pid} 2>/dev/null) || {{ echo gone; exit 0; }}
-set -- $ids
-user=$1 uid=$2 gid=$3 groups=--init-groups
-[ "$user" = UNKNOWN ] && user=$uid groups=--clear-groups
+        r#"{CLIENT_FUNCTIONS}
+user=$(stat -c %U /proc/{pid} 2>/dev/null) || {{ echo gone; exit 0; }}
+[ "$user" = UNKNOWN ] && user=$(stat -c %u /proc/{pid})
 printf '%s %s\n' "$user" "$(sed -n 's/^Umask:[[:space:]]*//p' /proc/{pid}/status 2>/dev/null)"
-client() {{ setpriv --reuid="$uid" --regid="$gid" "$groups" -- env -i "$(command -v tmux)" -u -S {socket} "$@"; }}
-answering=$(client display -p '#{{pid}}') || exit 2
+answering=$(tmux_as "$user" {socket} display -p '#{{pid}}') || exit $?
 [ "$answering" = {pid} ] || {{ echo "another server (pid $answering) answers at its socket"; exit 3; }}
-client list-panes -a -F {}"#,
+tmux_as "$user" {socket} list-panes -a -F {}"#,
         shell_quote(&format.join(&FIELD_SEPARATOR.to_string())),
         socket = shell_quote(&socket)
     );
@@ -790,6 +837,7 @@ client list-panes -a -F {}"#,
     let listed = match output.status {
         0 => list_sessions(session, pid, rest),
         3 => Err(anyhow!("{}", rest.trim_end())),
+        REFUSED | NO_SOCKET => Err(anyhow!("{}", output.stderr_text().trim_end())),
         status => Err(anyhow!("tmux exited with status {status}: {}", output.stderr_text())),
     };
     match listed {
@@ -1032,6 +1080,36 @@ pub(crate) mod tests {
         assert_eq!(parse_ss(output).unwrap(), [("/tmp/tmux-1000/default".to_string(), 1769201), ("/tmp/with space/sock".to_string(), 99)]);
         assert_eq!(parse_ss("").unwrap(), []);
         assert!(parse_ss("u_str LISTEN 0 128 /tmp/sock users:((\"tmux: server\",pid=99,fd=6))\n").is_err());
+    }
+
+    #[test]
+    fn client_functions_refuse_what_isnt_safe() {
+        use std::os::unix::fs::PermissionsExt;
+        // A directory that only we can write to, and a socket in one that
+        // anyone can
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        for (name, mode) in [("ours", 0o700), ("open", 0o777)] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::fs::set_permissions(dir.path().join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("open/socket")).unwrap();
+        let script = format!(
+            r#"{CLIENT_FUNCTIONS}
+d={}
+only_theirs "$(id -u)" "$d/ours"; echo "ours $? $why"
+only_theirs 4000000000 "$d/ours"; echo "another's $? ${{why%% *}}"
+only_theirs "$(id -u)" "$d/open"; echo "open $? $why"
+tmux_as "$(id -un)" "$d/ours/absent" kill-server; echo "absent $?"
+tmux_as "$(id -un)" "$d/open/socket" kill-server; echo "refused $?"
+as_user 'no such user' true; echo "nobody $?""#,
+            shell_quote(path)
+        );
+        let output = std::process::Command::new("sh").arg("-c").arg(&script).output().unwrap();
+        let expected = format!(
+            "ours 0 \nanother's 1 {path}/ours\nopen 1 others can write to {path}/open, which isn't sticky\nabsent {NO_SOCKET}\nrefused {REFUSED}\nnobody {REFUSED}\n"
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected, "{}", String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]

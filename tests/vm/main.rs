@@ -1268,6 +1268,36 @@ fn tmux_clients_run_as_the_servers_owner(vm: &Vm) -> Result<()> {
     clean_up(&mut session)
 }
 
+/// reboop sends a tmux client to a socket as a user only if nobody but that
+/// user (and root) could have put a server there.
+fn tmux_sockets_that_others_could_take_over_are_refused(vm: &Vm) -> Result<()> {
+    let mut session = clean_session(vm)?;
+    // A server of tester's whose socket is in a directory that anyone can
+    // write to isn't listed.
+    let open = "/var/tmp/reboop-test-open";
+    sh(&mut session, &format!("mkdir -m 777 {open} && systemd-run --quiet --unit=reboop-test-tmux-open -E PATH -p RemainAfterExit=yes --uid=tester tmux -S {open}/socket new-session -d -s open"))?;
+    wait_for(|| Ok(!tmux::capture(&mut session)?.is_empty()))?;
+    let servers = tmux::capture(&mut session)?;
+    let errors: Vec<_> = servers.iter().map(|server| (server.user.as_str(), server.error.clone().unwrap_or_default())).collect();
+    assert_eq!(errors, [("tester", format!("not connecting to {open}/socket as tester: others can write to {open}, which isn't sticky"))]);
+    sh(&mut session, "systemctl stop reboop-test-tmux-open")?;
+    wait_for(|| Ok(tmux::capture(&mut session)?.is_empty()))?;
+
+    // Once tester's server is stopped, root's is where its socket was (as
+    // anyone's could be, after a boot that empties /tmp): tester's sessions
+    // aren't brought back into it.
+    sh(&mut session, START_TMUX)?;
+    tester_tmux(&mut session)?;
+    let machine = resuming_machine(vm, &[]);
+    let refused = resume::stop(&vm.ssh, &machine, &mut Printer::new(&mut Vec::new(), false, None, None))?;
+    assert_eq!(refused, Vec::<String>::new());
+    sh(&mut session, &format!("rm -rf /tmp/tmux-1000 && mkdir /tmp/tmux-1000 && tmux -S {TESTER_SOCKET} new-session -d -s theirs"))?;
+    let problems = resume::start(&vm.ssh, &machine, None, &mut Printer::new(&mut Vec::new(), false, None, None))?;
+    assert_eq!(problems, [format!("tester's server at {TESTER_SOCKET} couldn't be brought back: not connecting to {TESTER_SOCKET} as tester: {TESTER_SOCKET} belongs to uid 0")]);
+    assert_eq!(sh(&mut session, &format!("tmux -S {TESTER_SOCKET} list-sessions -F '#{{session_name}}'"))?, "theirs\n");
+    clean_up(&mut session)
+}
+
 /// Runs `test` against the VM called `name`, which is set up by the first
 /// test to run on it.
 fn run(name: Name, test: Test) -> Result<(), Failed> {
@@ -1303,6 +1333,7 @@ fn main() {
         ("postflight_facts", postflight_facts),
         ("tmux_is_captured_stopped_and_started", tmux_is_captured_stopped_and_started),
         ("tmux_clients_run_as_the_servers_owner", tmux_clients_run_as_the_servers_owner),
+        ("tmux_sockets_that_others_could_take_over_are_refused", tmux_sockets_that_others_could_take_over_are_refused),
         ("systemd_boots_default_is_checked", systemd_boots_default_is_checked),
         ("luks_password_is_tested", luks_password_is_tested),
         ("initrd_host_key_is_checked", initrd_host_key_is_checked),
