@@ -243,9 +243,9 @@ fn is_failure(error: &anyhow::Error) -> bool {
 
 /// The start of a shell command line that runs a tmux client against the
 /// server at `server`'s socket: as `server`'s user (see [`tmux::as_user`]),
-/// and with no environment, so that none of this session's reaches what the
-/// client makes: a session would get some (like SSH_CONNECTION), and a pane
-/// made through a client that isn't attached gets the client's PATH.
+/// and without an environment, so that none of this session's reaches what
+/// the client makes: a session would get some (like SSH_CONNECTION), and a
+/// pane made through a client that isn't attached gets the client's PATH.
 /// (Sessions are made with -E too, since update-environment would take the
 /// missing DISPLAY and such as reasons to unset the server's in them.)
 fn client(server: &Server) -> String {
