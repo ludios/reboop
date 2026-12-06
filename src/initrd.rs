@@ -1,10 +1,11 @@
 //! Finding the LUKS devices a machine's initrd will ask to unlock, testing
-//! the password beforehand, and unlocking them over SSH to the systemd initrd.
+//! the password and the initrd's SSH host key beforehand, and unlocking
+//! them over SSH to the systemd initrd.
 
 use crate::child::{self, ChildProcess, Killer};
 use crate::deadline::{Deadline, Permanent};
-use crate::ssh::{QUICK, Session, Ssh, Target, is_permanent_failure, sh_c};
-use anyhow::{Result, anyhow, bail};
+use crate::ssh::{KnownKeys, PublicKey, QUICK, Session, Ssh, Target, is_permanent_failure, sh_c, shell_quote};
+use anyhow::{Result, anyhow, bail, ensure};
 use std::fmt;
 use std::time::Duration;
 use tracing::info;
@@ -113,6 +114,95 @@ pub fn test_luks_password(ssh: &Ssh, target: &Target, password: &str, deadline: 
             String::from_utf8_lossy(&output.stderr).trim()
         ),
     }
+}
+
+/// The files that the boot loader copies into an initrd from the machine:
+/// the sources in the generation's append-initrd-secrets script (`script`),
+/// which NixOS writes as a `cp -a SOURCE "$tmp/.initrd-secrets/DEST"` line
+/// for each.
+fn secret_sources(script: &str) -> Vec<String> {
+    script
+        .lines()
+        .filter_map(|line| {
+            let (source, dest) = line.trim().strip_prefix("cp -a ")?.split_once(' ')?;
+            dest.starts_with("\"$tmp/.initrd-secrets/").then(|| source.to_string())
+        })
+        .collect()
+}
+
+/// An SSH host key of an initrd's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostKey {
+    /// The file on the machine that the boot loader copies into the initrd.
+    pub source: String,
+    pub key: PublicKey,
+}
+
+/// The SSH host keys that the boot loader copies into `system`'s initrd
+/// from the machine at the other end of `session`: the public halves of
+/// the files in `system`'s append-initrd-secrets that are SSH private keys,
+/// as they are now.  (The private halves stay on the machine.)  Fails if
+/// none are.
+pub fn host_keys(session: &mut Session, system: &str) -> Result<Vec<HostKey>> {
+    let script_path = format!("{system}/append-initrd-secrets");
+    let script = session.run_ok(&format!("cat {}", shell_quote(&script_path)), QUICK)?;
+    let mut keys = Vec::new();
+    let mut not_keys = Vec::new();
+    for source in secret_sources(&script) {
+        // ssh-keygen refuses a key file that others can read, as one from
+        // the Nix store is, but not a pipe.
+        let derive = format!("cat {} | ssh-keygen -y -P '' -f /dev/stdin", shell_quote(&source));
+        let output = session.run(&derive, QUICK)?;
+        if output.status == 0 {
+            keys.push(HostKey { source, key: PublicKey::parse(&output.stdout_text())? });
+        } else {
+            not_keys.push(format!("{source} ({})", output.stderr_text().replace('\n', "; ")));
+        }
+    }
+    if keys.is_empty() {
+        let copied = if not_keys.is_empty() { "it copies none".to_string() } else { not_keys.join(", ") };
+        bail!("found no SSH host key among the files that {script_path} copies into the initrd ({copied})");
+    }
+    Ok(keys)
+}
+
+/// Why ssh wouldn't accept an initrd that has the host keys `keys`, given
+/// what known_hosts has for the initrd (`known`); empty if ssh would.
+///
+/// ssh asks for a type of key that known_hosts has for the host, if the
+/// host has one, so each of the initrd's keys of such a type has to be
+/// there, as well as at least one key.
+pub fn host_key_problems(keys: &[HostKey], known: &KnownKeys) -> Vec<String> {
+    let name = &known.name;
+    let mut problems = Vec::new();
+    for HostKey { source, key } in keys {
+        let kind = &key.kind;
+        if known.revoked.contains(key) {
+            problems.push(format!("known_hosts revokes the initrd's {kind} key (from {source})"));
+        } else if !known.accepted.contains(key) && known.accepted.iter().any(|known| known.kind == *kind) {
+            problems.push(format!("known_hosts has another {kind} key for {name} than the initrd's (from {source})"));
+        }
+    }
+    if !keys.iter().any(|HostKey { key, .. }| known.accepted.contains(key)) {
+        let lines: Vec<String> = keys.iter().map(|HostKey { key, .. }| format!("{name} {key}")).collect();
+        problems.push(format!(
+            "known_hosts has none of the initrd's keys for {name}; these lines, read over SSH from the machine, would trust them:\n{}",
+            lines.join("\n")
+        ));
+    }
+    problems
+}
+
+/// Makes sure that ssh will accept the host key of the initrd at `target`,
+/// as `system` has the boot loader copy it into the initrd from the
+/// machine at the other end of `session` (see [`host_keys`] and
+/// [`host_key_problems`]).  Returns the name that ssh knows the key under.
+pub fn check_host_key(ssh: &Ssh, target: &Target, session: &mut Session, system: &str) -> Result<String> {
+    let keys = host_keys(session, system)?;
+    let known = ssh.known_keys(target)?;
+    let problems = host_key_problems(&keys, &known);
+    ensure!(problems.is_empty(), "ssh wouldn't accept the initrd's host key: {}", problems.join("; "));
+    Ok(known.name)
 }
 
 /// Removes terminal escape sequences, which systemd uses for colors.
@@ -272,6 +362,54 @@ mod tests {
         assert_eq!(find_prompt(answered.as_bytes()), None);
         let asked_again = format!("{answered}{PROMPT}");
         assert_eq!(find_prompt(asked_again.as_bytes()).as_deref(), Some("🔐 Please enter passphrase for disk root:"));
+    }
+
+    #[test]
+    fn finds_the_sources_of_initrd_secrets() {
+        let script = r#"#!/nix/store/w6nf5sb640xbg53q0fyh1fhcpb17ppg4-bash-interactive-5.3p20/bin/bash -e
+tmp=$(mktemp -d ${TMPDIR:-/tmp}/initrd-secrets.XXXXXXXXXX)
+
+mkdir -p $(dirname "$tmp/.initrd-secrets//var/secrets/initrd/ssh_host_rsa_key")
+cp -a /var/secrets/initrd/ssh_host_rsa_key "$tmp/.initrd-secrets//var/secrets/initrd/ssh_host_rsa_key"
+
+mkdir -p $(dirname "$tmp/.initrd-secrets//etc/ssh/ssh_host_ed25519_key")
+cp -a /nix/store/aaa-ssh_host_ed25519_key "$tmp/.initrd-secrets//etc/ssh/ssh_host_ed25519_key"
+
+"#;
+        assert_eq!(secret_sources(script), ["/var/secrets/initrd/ssh_host_rsa_key", "/nix/store/aaa-ssh_host_ed25519_key"]);
+        assert_eq!(secret_sources("#!/bin/bash -e\nexit 0\n"), Vec::<String>::new());
+    }
+
+    fn host_key(source: &str, kind: &str, base64: &str) -> HostKey {
+        HostKey { source: source.into(), key: PublicKey { kind: kind.into(), base64: base64.into() } }
+    }
+
+    #[test]
+    fn finds_host_key_problems() {
+        let ed25519 = host_key("/ed", "ssh-ed25519", "AAAAed");
+        let rsa = host_key("/rsa", "ssh-rsa", "AAAArsa");
+        let other_ed25519 = PublicKey { kind: "ssh-ed25519".into(), base64: "AAAAold".into() };
+        let known = |accepted: &[&PublicKey], revoked: &[&PublicKey]| KnownKeys {
+            name: "[10.0.0.1]:23".into(),
+            accepted: accepted.iter().map(|&key| key.clone()).collect(),
+            revoked: revoked.iter().map(|&key| key.clone()).collect(),
+        };
+        let keys = [ed25519.clone(), rsa.clone()];
+
+        // One known key will do, if ssh won't ask for the other's type.
+        assert_eq!(host_key_problems(&keys, &known(&[&ed25519.key], &[])), Vec::<String>::new());
+        assert_eq!(host_key_problems(&keys, &known(&[&rsa.key, &other_ed25519], &[])), [
+            "known_hosts has another ssh-ed25519 key for [10.0.0.1]:23 than the initrd's (from /ed)"
+        ]);
+        assert_eq!(host_key_problems(&keys, &known(&[&ed25519.key, &rsa.key], &[&rsa.key])), [
+            "known_hosts revokes the initrd's ssh-rsa key (from /rsa)"
+        ]);
+        assert_eq!(host_key_problems(&keys[..1], &known(&[&other_ed25519], &[])), [
+            "known_hosts has another ssh-ed25519 key for [10.0.0.1]:23 than the initrd's (from /ed)",
+            "known_hosts has none of the initrd's keys for [10.0.0.1]:23; these lines, read over SSH from the machine, would trust them:\n\
+             [10.0.0.1]:23 ssh-ed25519 AAAAed",
+        ]);
+        assert_eq!(host_key_problems(&keys, &known(&[], &[])).len(), 1);
     }
 
     #[test]

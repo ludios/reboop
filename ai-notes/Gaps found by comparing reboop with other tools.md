@@ -1,9 +1,5 @@
 Survey of 2026-12-04, comparing reboop with machine-manager (https://ludios.org/machine-manager/), kured, needrestart, nixos-needsreboot, nixpkgs' `system.autoUpgrade.allowReboot`, Ansible's reboot module, deploy-rs and molly-guard, then corrected by the reviews in ~/.ai-code-reviews/*/97e88a0365e2f5e2f53447e4ddfb2d6c8928a413. The user hasn't chosen among these ideas yet.
 
-## Verified security problem: root's tmux client obeys the user's tmux server
-
-`capture_server` in src/tmux.rs runs `tmux -S SOCKET display` and `list-panes` as root against every user's server, and a restore drives servers through their sockets as root too. A server makes a command client open files for it: with `set-hook -g after-list-panes 'set-buffer -b evil DATA ; save-buffer -b evil PATH'`, strace showed the `list-panes` client itself opening PATH (relative to the client's cwd) with O_WRONLY|O_CREAT|O_TRUNC (tmux 3.8). So any local user who runs a tmux server can make `reboop check` write a file of their choice as root (e.g. /root/.ssh/authorized_keys); `load-buffer` likely reads one the same way. Likely fix: run the tmux client as the server's owner (`setpriv --reuid --regid --init-groups`), since the script already reads the owner from `stat /proc/PID`.
-
 ## Work that reboop sees only indirectly
 
 - Besides its process-name lists, reboop refuses for shutdown inhibitor locks, systemd jobs that last 5 seconds, nixbld processes, load and network traffic. It doesn't otherwise see plain SSH sessions, GNU screen, zellij, mosh, a VS Code remote server, `nohup` jobs or `systemd --user` services. Treating every process in a `session-*.scope` or `user@*.service` as work would block every machine: user managers always run dbus and the like, reboop's own login starts `user@0.service`, and tmux panes share their server's scope. So start with advisory reporting.
@@ -18,7 +14,7 @@ Survey of 2026-12-04, comparing reboop with machine-manager (https://ludios.org/
 
 ## Initrd lockout
 
-reboop doesn't check, before rebooting, that ssh will accept the next initrd's host key. The default generation's `append-initrd-secrets` script names the key files on the machine. At boot loader install time, it copies them into the initrd on the ESP (systemd-boot), or into a separate `kernels/SYSTEM-secrets` file in each mirrored /boot (GRUB, install-grub.pl), so the files on disk can differ from what boots. Ask ssh itself (`ssh -G`, `ssh-keygen -F`) rather than assume `[ipv4]:port`: that form is bare `ipv4` for port 22, and HostKeyAlias or a host CA change it. The initrd's port, authorized keys and networking matter as much as its key.
+bounce checks, before rebooting a LUKS machine, that ssh will accept the initrd's host key (`initrd::check_host_key`; doc/spec.md, Reboot step 1). It reads the key files that the default generation's `append-initrd-secrets` names, as they are on disk. At boot loader install time, the script copies them into the initrd on the ESP (systemd-boot), or into a separate `kernels/SYSTEM-secrets` file in each mirrored /boot (GRUB, install-grub.pl), so a key changed after that goes unseen; comparing the key file's mtime with the default entry's initrd (or secrets) file would catch most of that cheaply. The initrd's port, authorized keys and networking matter as much as its key, and are unchecked. `check` does neither this nor the `ip=` check.
 
 ## REBOOT column
 

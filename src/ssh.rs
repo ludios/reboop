@@ -2,12 +2,13 @@
 //! the ssh binary (so the user's ssh config, agent and known_hosts all
 //! apply), and running commands there.
 
-use crate::child::{ChildProcess, Killer};
+use crate::child::{self, ChildProcess, Killer};
 use crate::deadline::{Deadline, Permanent, retry};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use std::fmt;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -103,6 +104,116 @@ impl Ssh {
             .arg(remote_command);
         command
     }
+
+    /// The host keys that known_hosts files have for `target`, looked up as
+    /// ssh would look them up (see [`KnownKeys`]), given `extra_args` and
+    /// the user's ssh config.  (Not those a KnownHostsCommand would add.)
+    pub fn known_keys(&self, target: &Target) -> Result<KnownKeys> {
+        let output = child::run(self.command(target, &["-G"], "true"), b"", Deadline::after(QUICK))?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "`ssh -G` for {target} failed ({}): {}", output.status, stderr.trim());
+        let (name, files) = host_key_lookup(&String::from_utf8_lossy(&output.stdout))?;
+        let mut known = KnownKeys { name, ..KnownKeys::default() };
+        // ssh takes "none" to mean no file.
+        for file in files.iter().filter(|file| *file != "none" && Path::new(file).exists()) {
+            let mut command = Command::new("ssh-keygen");
+            command.args(["-F", &known.name, "-f", file]);
+            let output = child::run(command, b"", Deadline::after(QUICK))?;
+            match output.status.code() {
+                Some(0) => add_found_keys(&mut known, &String::from_utf8_lossy(&output.stdout))?,
+                // Not found
+                Some(1) => {}
+                _ => bail!(
+                    "`ssh-keygen -F {} -f {file}` failed ({}): {}",
+                    known.name,
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            }
+        }
+        Ok(known)
+    }
+}
+
+/// A public key, as ssh writes one: its type (e.g. "ssh-ed25519") and the
+/// key itself in base64.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicKey {
+    pub kind: String,
+    pub base64: String,
+}
+
+impl PublicKey {
+    /// Parses `text` as ssh-keygen prints a public key: "TYPE BASE64",
+    /// perhaps followed by a comment.
+    pub fn parse(text: &str) -> Result<PublicKey> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let [kind, base64, ..] = words[..] else { bail!("malformed public key: {text:?}") };
+        Ok(PublicKey { kind: kind.into(), base64: base64.into() })
+    }
+}
+
+impl fmt::Display for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} {}", self.kind, self.base64)
+    }
+}
+
+/// The host keys that ssh's known_hosts files have for a [`Target`].
+/// (Certificate authorities don't count.)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KnownKeys {
+    /// What ssh looks the target up by: its HostKeyAlias, or else its
+    /// address, as `[ADDRESS]:PORT` unless the port is 22.
+    pub name: String,
+    /// The keys ssh accepts from the target.
+    pub accepted: Vec<PublicKey>,
+    /// The keys ssh refuses (@revoked).
+    pub revoked: Vec<PublicKey>,
+}
+
+/// Where ssh looks for a target's host keys, given the configuration that
+/// `ssh -G` printed for the target (`config`).  Returns the name to look
+/// up (see [`KnownKeys::name`]) and the known_hosts files, which may not
+/// exist.
+fn host_key_lookup(config: &str) -> Result<(String, Vec<String>)> {
+    let mut hostname = None;
+    let mut port = None;
+    let mut alias = None;
+    let mut files = Vec::new();
+    for line in config.lines() {
+        let Some((keyword, value)) = line.split_once(' ') else { continue };
+        match keyword {
+            "hostname"     => hostname = Some(value),
+            "port"         => port = Some(value),
+            "hostkeyalias" => alias = Some(value),
+            "userknownhostsfile" | "globalknownhostsfile" => files.extend(value.split(' ').map(str::to_string)),
+            _ => {}
+        }
+    }
+    let (Some(hostname), Some(port)) = (hostname, port) else { bail!("`ssh -G` didn't print the hostname and port: {config:?}") };
+    let name = match (alias, port) {
+        (Some(alias), _) => alias.to_string(),
+        (None, "22") => hostname.to_string(),
+        (None, port) => format!("[{hostname}]:{port}"),
+    };
+    Ok((name, files))
+}
+
+/// Adds the keys in `found`, which `ssh-keygen -F` printed, to `known`.
+fn add_found_keys(known: &mut KnownKeys, found: &str) -> Result<()> {
+    for line in found.lines().filter(|line| !line.trim().is_empty() && !line.starts_with('#')) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let key = |kind: &str, base64: &str| PublicKey { kind: kind.into(), base64: base64.into() };
+        match words[..] {
+            ["@revoked", _, kind, base64, ..] => known.revoked.push(key(kind, base64)),
+            // @cert-authority
+            [marker, ..] if marker.starts_with('@') => {}
+            [_, kind, base64, ..] => known.accepted.push(key(kind, base64)),
+            _ => bail!("unexpected line from `ssh-keygen -F`: {line:?}"),
+        }
+    }
+    Ok(())
 }
 
 /// What a command run in a [`Session`] did.
@@ -365,6 +476,60 @@ mod tests {
         let tail = ["-T", "-F", "config", "-o", "HostName=10.0.0.1", "-p", "22", "root@one", "--", "true"];
         assert_eq!(args[args.len() - tail.len()..], tail);
         assert!(args[..args.len() - tail.len()].contains(&"StrictHostKeyChecking=yes"));
+    }
+
+    #[test]
+    fn finds_where_ssh_looks_up_host_keys() {
+        let files = "userknownhostsfile /home/u/.ssh/known_hosts /home/u/.ssh/known_hosts2\nglobalknownhostsfile /etc/ssh/ssh_known_hosts\n";
+        let all_files = ["/home/u/.ssh/known_hosts", "/home/u/.ssh/known_hosts2", "/etc/ssh/ssh_known_hosts"].map(String::from).to_vec();
+        let lookup = |config: &str| host_key_lookup(&format!("{config}{files}")).unwrap();
+        assert_eq!(lookup("hostname 10.0.0.1\nport 23\n"), ("[10.0.0.1]:23".into(), all_files.clone()));
+        assert_eq!(lookup("hostname 10.0.0.1\nport 22\n").0, "10.0.0.1");
+        assert_eq!(lookup("hostname 10.0.0.1\nport 23\nhostkeyalias one-initrd\n").0, "one-initrd");
+        assert!(host_key_lookup("port 23\n").is_err());
+    }
+
+    const KEY_1: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFPvg1L1rFpk2dfNpTMmbziE7Usm8cEjN39U/RbgrAOu";
+    const KEY_2: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP0DVcwfABLko4yMcY5UMAvrByV7eaiCZZRmrTSzykYv";
+    const KEY_3: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBB3oGd+5JwTcjzcw4AmcfpSnLdIxJ4Onwy22KhhfqkLC9xLSlc4oIuFtZ68idaHnts1/NC+QiFJQkgeOnNUhY2Y=";
+
+    #[test]
+    fn finds_known_keys_as_ssh_would() {
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        let lines = [
+            format!("[127.0.0.1]:2323 {KEY_1} comment"),
+            format!("@revoked [127.0.0.1]:2323 {KEY_2}"),
+            format!("@cert-authority * {KEY_3}"),
+            format!("[127.0.0.*]:2323 {KEY_3}"),
+            format!("127.0.0.1 {KEY_2}"),
+            format!("[127.0.0.1]:2324 {KEY_2}"),
+        ];
+        std::fs::write(&known_hosts, lines.join("\n") + "\n").unwrap();
+        // known_hosts2, which doesn't exist, doesn't count.
+        let missing = dir.path().join("known_hosts2");
+        let config = dir.path().join("ssh_config");
+        let config_text = format!(
+            "Host aliased\n  HostKeyAlias two\nHost *\n  UserKnownHostsFile \"{}\" \"{}\"\n  GlobalKnownHostsFile /dev/null\n",
+            known_hosts.display(),
+            missing.display()
+        );
+        std::fs::write(&config, config_text).unwrap();
+        let ssh = Ssh { extra_args: vec!["-F".into(), config.display().to_string()] };
+        let target = Target { name: "one".into(), address: "127.0.0.1".into(), port: 2323 };
+        let key = |text| PublicKey::parse(text).unwrap();
+
+        let known = ssh.known_keys(&target).unwrap();
+        assert_eq!(known, KnownKeys { name: "[127.0.0.1]:2323".into(), accepted: vec![key(KEY_1), key(KEY_3)], revoked: vec![key(KEY_2)] });
+        // Hashed, as by HashKnownHosts
+        let hashed = Command::new("ssh-keygen").args(["-H", "-f"]).arg(&known_hosts).output().unwrap();
+        assert!(hashed.status.success(), "{hashed:?}");
+        assert_eq!(ssh.known_keys(&target).unwrap(), known);
+
+        let port_22 = ssh.known_keys(&Target { port: 22, ..target.clone() }).unwrap();
+        assert_eq!((port_22.name.as_str(), port_22.accepted), ("127.0.0.1", vec![key(KEY_2)]));
+        let aliased = ssh.known_keys(&Target { name: "aliased".into(), ..target }).unwrap();
+        assert_eq!(aliased.name, "two");
     }
 
     #[test]
