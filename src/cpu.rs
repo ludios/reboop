@@ -31,12 +31,17 @@ const SKU_WORDS: [&str; 4] = ["HX", "MAX", "MAX+", "PRO"];
 
 /// Whether `word`, from a CPU's model, looks like its model number, like
 /// "9950X3D", "i7-8700K" or "N100": it has a digit and 3 characters or
-/// more, but it isn't an ordinal (like the "13th" of "13th Gen") and doesn't
-/// have a "." (like a clock speed or a version, "3.70GHz" or "2.5+").
+/// more, but it isn't an ordinal (like the "13th" of "13th Gen"), doesn't
+/// have a "." (like a clock speed or a version, "3.70GHz" or "2.5+"), and
+/// isn't one of qemu's words for its generic models: a version suffix (the
+/// "-v4" of "EPYC-Rome-v4"), a placeholder (the "xx" of "E312xx"), or a
+/// word size ("32-bit").
 fn is_model_number(word: &str) -> bool {
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     let ordinal = ["st", "nd", "rd", "th"].iter().any(|suffix| word.strip_suffix(suffix).is_some_and(digits));
-    word.chars().count() >= 3 && word.bytes().any(|byte| byte.is_ascii_digit()) && !word.contains('.') && !ordinal
+    let qemu = word.contains("xx") || word.ends_with("-bit");
+    let unversioned = word.rsplit_once("-v").filter(|(_, version)| digits(version)).map_or(word, |(name, _)| name);
+    word.chars().count() >= 3 && unversioned.bytes().any(|byte| byte.is_ascii_digit()) && !word.contains('.') && !ordinal && !qemu
 }
 
 /// Whether `word`, from a CPU's model, is a version, like the "v4" of a Xeon
@@ -167,6 +172,9 @@ mod tests {
         // Some of qemu's generic models
         assert_eq!(short("AMD EPYC-Rome Processor"), "? EPYC-Rome");
         assert_eq!(short("AMD EPYC-Milan Processor"), "? EPYC-Milan");
+        assert_eq!(short("AMD EPYC-Milan-v2 Processor"), "? EPYC-Milan-v2");
+        assert_eq!(short("Intel Xeon E312xx (Sandy Bridge)"), "? Xeon E312xx Sandy Bridge");
+        assert_eq!(short("Common 32-bit KVM processor"), "? Common 32-bit KVM");
         assert_eq!(short("Intel Xeon Processor (Skylake, IBRS)"), "? Xeon Skylake");
         assert_eq!(short("Intel Core Processor (Haswell, no TSX, IBRS)"), "? Core Haswell");
         assert_eq!(short("Common KVM processor"), "? Common KVM");
