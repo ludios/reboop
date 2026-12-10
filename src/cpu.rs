@@ -26,7 +26,7 @@ const TRADEMARKS: [&str; 6] = ["(R)", "(r)", "(TM)", "(tm)", "®", "™"];
 
 /// The words that tell apart CPUs with the same model number, like the "HX
 /// PRO" of "AMD Ryzen AI 9 HX PRO 370", which [`Cpu::short_model`] keeps
-/// where they come right before the model number.
+/// (in any case) where they come right before the model number.
 const SKU_WORDS: [&str; 4] = ["HX", "MAX", "MAX+", "PRO"];
 
 /// Whether `word`, from a CPU's model, looks like its model number, like
@@ -90,7 +90,7 @@ impl Cpu {
         let words: Vec<&str> = model.split_whitespace().filter(|word| !BRANDS.contains(word)).collect();
         let Some(number) = words.iter().position(|word| is_model_number(word)) else { return generic_model(&model) };
         let mut start = number;
-        while start > 0 && SKU_WORDS.contains(&words[start - 1]) {
+        while start > 0 && SKU_WORDS.iter().any(|sku| sku.eq_ignore_ascii_case(words[start - 1])) {
             start -= 1;
         }
         let end = if words.get(number + 1).is_some_and(|word| is_version(word)) { number + 2 } else { number + 1 };
@@ -166,6 +166,7 @@ mod tests {
         assert_eq!(short("AMD RYZEN AI MAX+ PRO 395 w/ Radeon 8060S"), "MAX+ PRO 395");
         assert_eq!(short("AMD Ryzen 7 PRO 4750U with Radeon Graphics"), "PRO 4750U");
         assert_eq!(short("AMD EPYC 7763 64-Core Processor"), "7763");
+        assert_eq!(short("Intel(R) Xeon(R) CPU Max 9480"), "Max 9480");
         assert_eq!(short("AMD FX(tm)-8350 Eight-Core Processor"), "FX-8350");
         assert_eq!(short("AMD Athlon(tm) II X2 250 Processor"), "250");
         assert_eq!(short("Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz"), "i7-8700K");
