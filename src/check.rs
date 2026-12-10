@@ -140,7 +140,7 @@ fn check_all(machines: &[&Machine], mut update: impl FnMut(Option<(usize, Update
     });
 }
 
-const HEADER: [&str; 19] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "OTHER", "NET", "LOAD", "ROOT", "SMART", "CPU", "MODEL", "RAM (GiB)", "ECC", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
+const HEADER: [&str; 19] = ["MACHINE", "OKAY", "SCRUB", "NIX", "TMUX", "OTHER", "ROOT", "SMART", "LOAD", "CPU", "MODEL", "RAM (GiB)", "ECC", "NET", "REBUILD", "REBOOT", "KERNEL", "BUILT", "BOOTED"];
 
 /// The headers centered over their columns; the rest are flush left.
 const CENTERED: [&str; 2] = ["OTHER", "RAM (GiB)"];
@@ -301,14 +301,14 @@ fn table_row(machine: &Machine, progress: &Progress, ram: Cell, spinner: char, z
         nix,
         tmux_cell(machine, facts),
         list(Red, other_reasons(facts).iter().map(String::as_str).collect()),
-        number(preflight::network_over_limit(machine, facts), format!("{:.2}", facts.network_bytes_per_sec / 1e6)),
-        number(preflight::load_over_limit(machine, facts), format!("{:.2}", facts.load_average_1min)),
         number(preflight::root_full(machine, facts), format!("{}%", facts.root_used_percent)),
         smart_cell(facts),
+        number(preflight::load_over_limit(machine, facts), format!("{:.2}", facts.load_average_1min)),
         Plain.cell(cpu.map_or("?".to_string(), |cpu| cpu.cores.to_string())).aligned(Right),
         Plain.cell(cpu.map_or("?".to_string(), Cpu::short_model)),
         ram,
         ecc_cell(facts.edac.as_ref(), machine.ecc, in_vm),
+        number(preflight::network_over_limit(machine, facts), format!("{:.2}", facts.network_bytes_per_sec / 1e6)),
         rebuild,
         list(Plain, reboot_reasons.iter().map(String::as_str).collect()),
         Plain.cell(human::version_change(&systems.running_kernel, &systems.default_kernel)),
@@ -581,16 +581,16 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
-            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                    NET    LOAD   ROOT  SMART  CPU  MODEL         RAM (GiB)        ECC        REBUILD  REBOOT                      KERNEL         BUILT        BOOTED\n\
-             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs  12.50  12.50   98%  sda      4  i5-6500   8 - 0.5 - 0   - 0.2  1 UE,3 CE  stale    new kernel,rebuilt systemd  6.18.54 → .55  ?            09-30T08:27\n\
-             two      yes                                                                                                  0.00   0.50   45%  ok      16  9950X3D  64 - 1   - 0.4 - 1.2  yes        ok                                   6.18.54        09-25T14:35  09-30T08:27\n\
+            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                    ROOT  SMART  LOAD   CPU  MODEL         RAM (GiB)        ECC        NET    REBUILD  REBOOT                      KERNEL         BUILT        BOOTED\n\
+             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs   98%  sda    12.50    4  i5-6500   8 - 0.5 - 0   - 0.2  1 UE,3 CE  12.50  stale    new kernel,rebuilt systemd  6.18.54 → .55  ?            09-30T08:27\n\
+             two      yes                                                                                                  45%  ok      0.50   16  9950X3D  64 - 1   - 0.4 - 1.2  yes         0.00  ok                                   6.18.54        09-25T14:35  09-30T08:27\n\
              three    error\n\
-             four     yes                                                                                                  0.00   0.50   45%  ok      16  9950X3D  64 - 1   - 0.4 - 1.2  yes        ?                                    6.18.54        09-25T14:35  09-30T08:27\n\
-             five     yes                                                                                                  0.00   0.50   45%  ok      16  9950X3D  64 - 1   - 0.4 - 1.2  host                                            6.18.54        09-25T14:35  09-30T08:27\n"
+             four     yes                                                                                                  45%  ok      0.50   16  9950X3D  64 - 1   - 0.4 - 1.2  yes         0.00  ?                                    6.18.54        09-25T14:35  09-30T08:27\n\
+             five     yes                                                                                                  45%  ok      0.50   16  9950X3D  64 - 1   - 0.4 - 1.2  host        0.00                                       6.18.54        09-25T14:35  09-30T08:27\n"
         );
         let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, Plain.cell(""), '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
-        assert_eq!(styles(&checks[0]), [Plain, Red, Red, Red, Red, Red, Red, Red, Red, Red, Plain, Plain, Plain, Yellow, Plain, Plain, Plain, Plain, Plain]);
-        assert_eq!(styles(&checks[1]), [Plain, Green, Plain, Plain, Plain, Plain, Green, Green, Green, Green, Plain, Plain, Plain, Green, Green, Plain, Plain, Plain, Plain]);
+        assert_eq!(styles(&checks[0]), [Plain, Red, Red, Red, Red, Red, Red, Red, Red, Plain, Plain, Plain, Yellow, Red, Plain, Plain, Plain, Plain, Plain]);
+        assert_eq!(styles(&checks[1]), [Plain, Green, Plain, Plain, Plain, Plain, Green, Green, Green, Plain, Plain, Plain, Green, Green, Green, Plain, Plain, Plain, Plain]);
         assert_eq!(styles(&checks[2])[..2], [Plain, Yellow]);
         let rebuild = HEADER.iter().position(|&title| title == "REBUILD").unwrap();
         assert_eq!(styles(&checks[3])[rebuild], Plain);
@@ -637,11 +637,11 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠙', false, &TimeZone::UTC),
-            "MACHINE  OKAY  SCRUB  NIX  TMUX  OTHER  NET   LOAD  ROOT  SMART  CPU  MODEL        RAM (GiB)       ECC  REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
+            "MACHINE  OKAY  SCRUB  NIX  TMUX  OTHER  ROOT  SMART  LOAD  CPU  MODEL        RAM (GiB)       ECC  NET   REBUILD  REBOOT  KERNEL   BUILT        BOOTED\n\
              one      ⠙\n\
-             two      yes                            0.00  0.50   45%  ok      16  9950X3D  64 - 1 - 0.4 - 1.2  yes  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
-             three    yes                            0.00  0.50   45%  ok      16  9950X3D  ? = 61.4            yes                   6.18.54  09-25T14:35  09-30T08:27\n\
-             four     yes                            0.00  0.50   45%  ok       ?  ?        ?                   yes                   6.18.54  09-25T14:35  09-30T08:27\n"
+             two      yes                             45%  ok     0.50   16  9950X3D  64 - 1 - 0.4 - 1.2  yes  0.00  ⠙                6.18.54  09-25T14:35  09-30T08:27\n\
+             three    yes                             45%  ok     0.50   16  9950X3D  ? = 61.4            yes  0.00                   6.18.54  09-25T14:35  09-30T08:27\n\
+             four     yes                             45%  ok     0.50    ?  ?        ?                   yes  0.00                   6.18.54  09-25T14:35  09-30T08:27\n"
         );
     }
 
