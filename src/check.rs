@@ -253,22 +253,22 @@ fn tmux_cell(machine: &Machine, facts: &Facts) -> Cell {
     cell.aligned(Right)
 }
 
-/// The table row about `machine`: the facts that decide whether to reboot
-/// it, red where they block a reboot, its CPU's cores and model (see
-/// [`Cpu::short_model`]; "?" if they weren't read), where its RAM goes
-/// (`ram`, which is its cell from [`ram_cells`]), whether the RAM uses ECC
-/// (see [`ecc_cell`]), whether a nixos-rebuild would change it
-/// ("ok" if not, "stale" if so, "?" if that couldn't be evaluated, or
-/// nothing if it wasn't checked), why it needs a reboot (if it does),
-/// the kernel it runs (and the system profile's kernel, if different,
-/// shortened as in [`human::version_change`]), and when the running kernel
-/// was built and booted, in `zone`.  Where `progress` says the
-/// check isn't done, `spinner` stands in for what's yet to come: in the
-/// OKAY cell of a row with only the hostname before the facts are in, and
-/// after that, if `machine`'s check_rebuild is on, in the REBUILD cell
-/// until the evaluation ends.  If `progress` says that
-/// `machine` couldn't be checked, the row has only the hostname and "error",
-/// in yellow.
+/// The table row about `machine`, in the order of [`HEADER`]: the facts
+/// that decide whether to reboot it, red where they block a reboot, its
+/// CPU's cores and model (see [`Cpu::short_model`]; "?" if they weren't
+/// read), where its RAM goes (`ram`, which is its cell from
+/// [`ram_cells`]), whether the RAM uses ECC (see [`ecc_cell`]), whether a
+/// nixos-rebuild would change it ("ok" if not, "stale" if so, "?" if that
+/// couldn't be evaluated, or nothing if it wasn't checked), why it needs a
+/// reboot (if it does), the kernel it runs (and the system profile's
+/// kernel, if different, shortened as in [`human::version_change`]), and
+/// when the running kernel was built and booted, in `zone`.  Where
+/// `progress` says the check isn't done, `spinner` stands in for what's
+/// yet to come: in the OKAY cell of a row with only the hostname before
+/// the facts are in, and after that, if `machine`'s check_rebuild is on, in
+/// the REBUILD cell until the evaluation ends.  If `progress` says that
+/// `machine` couldn't be checked, the row has only the hostname and
+/// "error", in yellow.
 fn table_row(machine: &Machine, progress: &Progress, ram: Cell, spinner: char, zone: &TimeZone) -> Vec<Cell> {
     let short_row = |okay: Cell| {
         let mut row = vec![Plain.cell(machine.hostname.clone()), okay];
