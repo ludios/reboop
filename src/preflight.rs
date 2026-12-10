@@ -3,6 +3,7 @@
 use crate::boot::{self, DefaultBoot};
 use crate::btrfs::{self, Device, Filesystem, ScrubState, ScrubStatus};
 use crate::config::Machine;
+use crate::cpu::Cpu;
 use crate::edac::Edac;
 use crate::facts::{self, Inhibitor, Job, Systems};
 use crate::human;
@@ -47,8 +48,8 @@ pub struct DiskFacts {
 
 /// What a machine is doing that a reboot would interrupt, and what a reboot
 /// would change; and, where [`gather`]'s caller fills them in, facts about
-/// the machine's RAM, and whether it's a VM, which don't keep it from
-/// rebooting.
+/// the machine's CPU and RAM, and whether it's a VM, which don't keep it
+/// from rebooting.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Facts {
     pub boot_id: String,
@@ -79,6 +80,9 @@ pub struct Facts {
     /// The whole disks beneath the btrfs filesystems and what SMART says
     /// about them, or `None` if the machine has no smartctl.
     pub disks: Option<Vec<DiskFacts>>,
+    /// As from [`crate::cpu::read`], which [`gather`] leaves to its caller
+    /// (`None`), as it doesn't keep the machine from rebooting.
+    pub cpu: Option<Cpu>,
     /// The total usable RAM in bytes, as from [`facts::mem_total_bytes`],
     /// which [`gather`] leaves to its caller (`None`), as it doesn't keep the
     /// machine from rebooting.
@@ -154,6 +158,7 @@ pub fn gather(session: &mut Session, hostname: &str) -> Result<Facts> {
         lasting_jobs,
         btrfs,
         disks,
+        cpu: None,
         mem_total_bytes: None,
         ram: None,
         edac: None,
@@ -347,6 +352,7 @@ pub(crate) fn idle_facts() -> Facts {
             disk: Disk { path: "/dev/sda".into(), model: Some("QEMU HARDDISK".into()), serial: Some("QM00001".into()) },
             smart: Smart::Read { passed: Some(true), warnings: BTreeMap::new(), incomplete: None },
         }]),
+        cpu: Some(Cpu { cores: 16, model: "AMD Ryzen 9 9950X3D 16-Core Processor".into() }),
         mem_total_bytes: Some(64_404_612 << 10),
         ram: Some(Ram { installed_bytes: 64 << 30, gfx_bytes: 1 << 30, firmware_bytes: 373_628 << 10, kernel_bytes: 1252 << 20 }),
         edac: Some(Edac { dimm_modes: vec!["SECDED".into(), "SECDED".into()], corrected_errors: 0, uncorrected_errors: 0 }),

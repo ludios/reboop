@@ -16,6 +16,7 @@ use reboop::boot;
 use reboop::bounce::{self, Outcome};
 use reboop::btrfs::{self, Device, ScrubState};
 use reboop::config::{Machine, TmuxPolicy};
+use reboop::cpu;
 use reboop::deadline::{Deadline, Permanent};
 use reboop::edac::{self, Edac};
 use reboop::facts::{self, Rebuild};
@@ -176,6 +177,10 @@ fn identity_and_systems(vm: &Vm) -> Result<()> {
     // qemu's q35 machine has no memory controller that EDAC knows.
     assert_eq!(edac::read(&mut session)?, Edac::default());
     assert_eq!(facts::virtualization(&mut session)?, "kvm");
+    // qemu gives each of the VM's 2 CPUs (see harness::start_qemu) a core of
+    // its own.
+    let cpu = cpu::read(&mut session)?;
+    assert!(cpu.cores == 2 && !cpu.model.is_empty(), "{cpu:?}");
     Ok(())
 }
 

@@ -6,6 +6,7 @@ pub mod btrfs;
 pub mod check;
 pub mod child;
 pub mod config;
+pub mod cpu;
 pub mod deadline;
 pub mod edac;
 pub mod facts;
