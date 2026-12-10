@@ -531,7 +531,7 @@ mod tests {
         let reencrypt = Process { pid: 1235, ppid: 1, user: "root".into(), args: "cryptsetup reencrypt /dev/sda2".into() };
         facts.busy_processes.insert(Activity::Cryptsetup, vec![reencrypt]);
         facts.network_bytes_per_sec = 12_500_000.0;
-        facts.load_average_1min = 12.5;
+        facts.load_average_1min = 9.75;
         facts.root_used_percent = 98;
         facts.cpu = Some(Cpu { cores: 4, model: "Intel(R) Core(TM) i5-6500 CPU @ 3.20GHz".into() });
         // Other widths than in the other rows, to show that the numbers line up
@@ -581,12 +581,12 @@ mod tests {
         ];
         assert_eq!(
             table(&checks, '⠋', false, &TimeZone::UTC),
-            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                    ROOT  SMART  LOAD   CPU  MODEL         RAM (GiB)        ECC        NET    REBUILD  REBOOT                      KERNEL         BUILT        BOOTED\n\
-             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs   98%  sda    12.50    4  i5-6500   8 - 0.5 - 0   - 0.2  1 UE,3 CE  12.50  stale    new kernel,rebuilt systemd  6.18.54 → .55  ?            09-30T08:27\n\
-             two      yes                                                                                                  45%  ok      0.50   16  9950X3D  64 - 1   - 0.4 - 1.2  yes         0.00  ok                                   6.18.54        09-25T14:35  09-30T08:27\n\
+            "MACHINE  OKAY   SCRUB  NIX  TMUX                                    OTHER                                    ROOT  SMART  LOAD  CPU  MODEL         RAM (GiB)        ECC        NET    REBUILD  REBOOT                      KERNEL         BUILT        BOOTED\n\
+             one      no     /        1     1  btrfs balance,btrfs device trouble,switch,rsync,cryptsetup,inhibitor,jobs   98%  sda    9.75    4  i5-6500   8 - 0.5 - 0   - 0.2  1 UE,3 CE  12.50  stale    new kernel,rebuilt systemd  6.18.54 → .55  ?            09-30T08:27\n\
+             two      yes                                                                                                  45%  ok     0.50   16  9950X3D  64 - 1   - 0.4 - 1.2  yes         0.00  ok                                   6.18.54        09-25T14:35  09-30T08:27\n\
              three    error\n\
-             four     yes                                                                                                  45%  ok      0.50   16  9950X3D  64 - 1   - 0.4 - 1.2  yes         0.00  ?                                    6.18.54        09-25T14:35  09-30T08:27\n\
-             five     yes                                                                                                  45%  ok      0.50   16  9950X3D  64 - 1   - 0.4 - 1.2  host        0.00                                       6.18.54        09-25T14:35  09-30T08:27\n"
+             four     yes                                                                                                  45%  ok     0.50   16  9950X3D  64 - 1   - 0.4 - 1.2  yes         0.00  ?                                    6.18.54        09-25T14:35  09-30T08:27\n\
+             five     yes                                                                                                  45%  ok     0.50   16  9950X3D  64 - 1   - 0.4 - 1.2  host        0.00                                       6.18.54        09-25T14:35  09-30T08:27\n"
         );
         let styles = |(machine, progress): &(&Machine, Progress)| table_row(machine, progress, Plain.cell(""), '⠋', &TimeZone::UTC).into_iter().map(|cell| cell.spans[0].0).collect::<Vec<_>>();
         assert_eq!(styles(&checks[0]), [Plain, Red, Red, Red, Red, Red, Red, Red, Red, Plain, Plain, Plain, Yellow, Red, Plain, Plain, Plain, Plain, Plain]);
@@ -613,7 +613,7 @@ mod tests {
              one: systemd job: start nixos-upgrade.service (running) for 5s or more\n\
              one: root filesystem: 98% used, and it's full at 97%\n\
              one: network: 12.50 MB/s is over the limit of 1.00 MB/s\n\
-             one: load average: 12.50 is over the limit of 2\n\
+             one: load average: 9.75 is over the limit of 2\n\
              one: nixos-rebuild would change the system: /nix/store/aaa-nixos-system-one-26.05 → /nix/store/ccc-nixos-system-one-26.05\n\
              \n\
              three: failed to open a session: no route to host\n    second line\n\
