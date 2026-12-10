@@ -24,6 +24,11 @@ const BRANDS: [&str; 2] = ["AMD", "Intel"];
 /// The trademark signs that [`Cpu::short_model`] leaves out.
 const TRADEMARKS: [&str; 6] = ["(R)", "(r)", "(TM)", "(tm)", "®", "™"];
 
+/// The words that tell apart CPUs with the same model number, like the "HX
+/// PRO" of "AMD Ryzen AI 9 HX PRO 370", which [`Cpu::short_model`] keeps
+/// where they come right before the model number.
+const SKU_WORDS: [&str; 4] = ["HX", "MAX", "MAX+", "PRO"];
+
 /// Whether `word`, from a CPU's model, looks like its model number, like
 /// "9950X3D", "i7-8700K" or "N100": it has a digit and 3 characters or
 /// more, but it isn't an ordinal (like the "13th" of "13th Gen") and doesn't
@@ -41,22 +46,37 @@ fn is_version(word: &str) -> bool {
 }
 
 impl Cpu {
-    /// The model number (see [`is_model_number`]) in the model, with its
-    /// version if the next word is one, and without trademark signs: e.g.
-    /// "9950X3D" for "AMD Ryzen 9 9950X3D 16-Core Processor", "i7-8700K"
-    /// for "Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz", or "E5-2680 v4" for
-    /// "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz".  Where the model doesn't
-    /// have a word like a model number, as in a VM's "QEMU Virtual CPU
-    /// version 2.5+", it's the whole model, without the brand or the
-    /// trademark signs, with one space between words.
+    /// The model number (see [`is_model_number`]) in the model, with the
+    /// [`SKU_WORDS`] right before it, and its version if the next word is
+    /// one, without trademark signs: e.g. "9950X3D" for "AMD Ryzen 9 9950X3D
+    /// 16-Core Processor", "HX PRO 370" for "AMD Ryzen AI 9 HX PRO 370 w/
+    /// Radeon 890M", "i7-8700K" for "Intel(R) Core(TM) i7-8700K CPU @
+    /// 3.70GHz", or "E5-2680 v4" for "Intel(R) Xeon(R) CPU E5-2680 v4 @
+    /// 2.40GHz".  Where the model doesn't have a word like a model number,
+    /// as in a VM whose hypervisor shows a generic model, it's "?" and the
+    /// model without the brand, "Processor" or trademark signs, and with
+    /// only the first item of anything in parentheses: e.g. "? EPYC-Rome"
+    /// for "AMD EPYC-Rome Processor", or "? Xeon Skylake" for "Intel Xeon
+    /// Processor (Skylake, IBRS)".
     pub fn short_model(&self) -> String {
         let mut model = self.model.clone();
         for sign in TRADEMARKS {
             model = model.replace(sign, "");
         }
+        if let Some((before, inside)) = model.split_once('(') {
+            let first = inside.split([',', ')']).next().unwrap_or_default();
+            model = format!("{before} {first}");
+        }
         let words: Vec<&str> = model.split_whitespace().filter(|word| !BRANDS.contains(word)).collect();
-        let Some(start) = words.iter().position(|word| is_model_number(word)) else { return words.join(" ") };
-        let end = if words.get(start + 1).is_some_and(|word| is_version(word)) { start + 2 } else { start + 1 };
+        let Some(number) = words.iter().position(|word| is_model_number(word)) else {
+            let name: Vec<&str> = words.into_iter().filter(|word| !word.eq_ignore_ascii_case("Processor")).collect();
+            return format!("? {}", name.join(" "));
+        };
+        let mut start = number;
+        while start > 0 && SKU_WORDS.contains(&words[start - 1]) {
+            start -= 1;
+        }
+        let end = if words.get(number + 1).is_some_and(|word| is_version(word)) { number + 2 } else { number + 1 };
         words[start..end].join(" ")
     }
 }
@@ -121,7 +141,11 @@ mod tests {
     fn shortens_models() {
         let short = |model: &str| Cpu { cores: 1, model: model.into() }.short_model();
         assert_eq!(short("AMD Ryzen 9 9950X3D 16-Core Processor"), "9950X3D");
-        assert_eq!(short("AMD Ryzen AI 9 HX 370 w/ Radeon 890M"), "370");
+        assert_eq!(short("AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M"), "HX PRO 370");
+        assert_eq!(short("AMD Ryzen AI 9 HX 370 w/ Radeon 890M"), "HX 370");
+        assert_eq!(short("AMD RYZEN AI MAX+ PRO 395 w/ Radeon 8060S"), "MAX+ PRO 395");
+        assert_eq!(short("AMD Ryzen 7 PRO 4750U with Radeon Graphics"), "PRO 4750U");
+        assert_eq!(short("AMD EPYC 7763 64-Core Processor"), "7763");
         assert_eq!(short("AMD FX(tm)-8350 Eight-Core Processor"), "FX-8350");
         assert_eq!(short("AMD Athlon(tm) II X2 250 Processor"), "250");
         assert_eq!(short("Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz"), "i7-8700K");
@@ -129,8 +153,13 @@ mod tests {
         assert_eq!(short("Intel(R) N100"), "N100");
         assert_eq!(short("Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz"), "E5-2680 v4");
         assert_eq!(short("Intel(R) Xeon(R) CPU           X5650  @ 2.67GHz"), "X5650");
-        assert_eq!(short("Intel(R) Xeon(R) CPU @ 2.20GHz"), "Xeon CPU @ 2.20GHz");
-        assert_eq!(short("Intel Core Processor (Skylake, IBRS)"), "Core Processor (Skylake, IBRS)");
-        assert_eq!(short("QEMU Virtual CPU version 2.5+"), "QEMU Virtual CPU version 2.5+");
+        assert_eq!(short("Intel(R) Xeon(R) CPU @ 2.20GHz"), "? Xeon CPU @ 2.20GHz");
+        // Some of qemu's generic models
+        assert_eq!(short("AMD EPYC-Rome Processor"), "? EPYC-Rome");
+        assert_eq!(short("AMD EPYC-Milan Processor"), "? EPYC-Milan");
+        assert_eq!(short("Intel Xeon Processor (Skylake, IBRS)"), "? Xeon Skylake");
+        assert_eq!(short("Intel Core Processor (Haswell, no TSX, IBRS)"), "? Core Haswell");
+        assert_eq!(short("Common KVM processor"), "? Common KVM");
+        assert_eq!(short("QEMU Virtual CPU version 2.5+"), "? QEMU Virtual CPU version 2.5+");
     }
 }
