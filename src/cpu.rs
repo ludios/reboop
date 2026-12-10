@@ -50,6 +50,25 @@ fn is_version(word: &str) -> bool {
     word.strip_prefix(['v', 'V']).is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// What [`Cpu::short_model`] shows for `model` (without trademark signs)
+/// if it doesn't have a model number, as where a VM's hypervisor shows a
+/// generic model: "?" and the words of `model` without the brand or
+/// "Processor", and with only the first item of what's in its parentheses,
+/// e.g. "? EPYC-Rome" for "AMD EPYC-Rome Processor", or "? Xeon Skylake"
+/// for "Intel Xeon Processor (Skylake, IBRS)"; or "?" and `model` if that
+/// leaves no words.
+fn generic_model(model: &str) -> String {
+    let (before, rest) = model.split_once('(').unwrap_or((model, ""));
+    let (inside, after) = rest.split_once(')').unwrap_or((rest, ""));
+    let first = inside.split_once(',').map_or(inside, |(first, _)| first);
+    let shown = |word: &&str| !BRANDS.contains(word) && !word.eq_ignore_ascii_case("Processor");
+    let words: Vec<&str> = [before, first, after].iter().flat_map(|text| text.split_whitespace()).filter(shown).collect();
+    if words.is_empty() {
+        return format!("? {}", model.trim());
+    }
+    format!("? {}", words.join(" "))
+}
+
 impl Cpu {
     /// The model number (see [`is_model_number`]) in the model, with the
     /// [`SKU_WORDS`] right before it, and its version if the next word is
@@ -58,11 +77,7 @@ impl Cpu {
     /// Radeon 890M", "i7-8700K" for "Intel(R) Core(TM) i7-8700K CPU @
     /// 3.70GHz", or "E5-2680 v4" for "Intel(R) Xeon(R) CPU E5-2680 v4 @
     /// 2.40GHz".  Where the model doesn't have a word like a model number,
-    /// as in a VM whose hypervisor shows a generic model, it's "?" and the
-    /// model without the brand, "Processor" or trademark signs, and with
-    /// only the first item of anything in parentheses: e.g. "? EPYC-Rome"
-    /// for "AMD EPYC-Rome Processor", or "? Xeon Skylake" for "Intel Xeon
-    /// Processor (Skylake, IBRS)".
+    /// see [`generic_model`].
     pub fn short_model(&self) -> String {
         let mut model = self.model.clone();
         // A space in place of a sign, as in "Core(TM)2 Duo", except before a
@@ -72,15 +87,8 @@ impl Cpu {
         }
         // The model number of a Westmere-EX Xeon, like "E7- 4870", in one word
         model = model.replace("- ", "-");
-        if let Some((before, inside)) = model.split_once('(') {
-            let first = inside.split([',', ')']).next().unwrap_or_default();
-            model = format!("{before} {first}");
-        }
         let words: Vec<&str> = model.split_whitespace().filter(|word| !BRANDS.contains(word)).collect();
-        let Some(number) = words.iter().position(|word| is_model_number(word)) else {
-            let name: Vec<&str> = words.into_iter().filter(|word| !word.eq_ignore_ascii_case("Processor")).collect();
-            return format!("? {}", name.join(" "));
-        };
+        let Some(number) = words.iter().position(|word| is_model_number(word)) else { return generic_model(&model) };
         let mut start = number;
         while start > 0 && SKU_WORDS.contains(&words[start - 1]) {
             start -= 1;
@@ -175,6 +183,10 @@ mod tests {
         assert_eq!(short("AMD EPYC-Milan-v2 Processor"), "? EPYC-Milan-v2");
         assert_eq!(short("Intel Xeon E312xx (Sandy Bridge)"), "? Xeon E312xx Sandy Bridge");
         assert_eq!(short("Common 32-bit KVM processor"), "? Common 32-bit KVM");
+        assert_eq!(short("AMD EPYC-Rome-v4 Processor (no XSAVES)"), "? EPYC-Rome-v4 no XSAVES");
+        assert_eq!(short("Intel Processor"), "? Intel Processor");
+        // A model number after parentheses (a made-up model)
+        assert_eq!(short("VIA Nano processor (1.6GHz Capable) U2250"), "U2250");
         assert_eq!(short("Intel Xeon Processor (Skylake, IBRS)"), "? Xeon Skylake");
         assert_eq!(short("Intel Core Processor (Haswell, no TSX, IBRS)"), "? Core Haswell");
         assert_eq!(short("Common KVM processor"), "? Common KVM");
