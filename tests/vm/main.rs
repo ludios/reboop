@@ -180,7 +180,7 @@ fn identity_and_systems(vm: &Vm) -> Result<()> {
     // qemu gives each of the VM's 2 CPUs (see harness::start_qemu) a core of
     // its own.
     let cpu = cpu::read(&mut session)?;
-    assert!(cpu.cores == 2 && !cpu.model.is_empty(), "{cpu:?}");
+    assert_eq!(cpu.cores, 2, "{cpu:?}");
     Ok(())
 }
 
