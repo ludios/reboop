@@ -85,8 +85,10 @@ impl Cpu {
     }
 }
 
-/// Parses /proc/cpuinfo's "model name\t: MODEL" `line`, returning MODEL.
+/// Parses `line`, /proc/cpuinfo's first "model name\t: MODEL" line (empty
+/// if it doesn't have one), returning MODEL.
 fn parse_model(line: &str) -> Result<String> {
+    ensure!(!line.is_empty(), "/proc/cpuinfo doesn't name the model");
     let model = line.split_once(':').filter(|(key, _)| key.trim_end() == "model name").map(|(_, model)| model.trim());
     let model = model.filter(|model| !model.is_empty()).with_context(|| format!("unexpected model name line {line:?}"))?;
     Ok(model.to_string())
@@ -106,15 +108,15 @@ fn count_cores(output: &str) -> Result<usize> {
         ensure!(valid, "unexpected core_cpus_list {list:?}");
         cores.insert(list);
     }
-    ensure!(!cores.is_empty(), "no CPU's core_cpus_list says anything");
+    ensure!(!cores.is_empty(), "the core_cpus_list files didn't list any CPU");
     Ok(cores.len())
 }
 
 /// The CPU of the machine at the other end of `session`.  Fails if
-/// /proc/cpuinfo doesn't name a model (as on ARM), or if a CPU's topology
+/// /proc/cpuinfo doesn't name the model (as on 64-bit ARM), or if a CPU's topology
 /// can't be read.
 pub fn read(session: &mut Session) -> Result<Cpu> {
-    let model = parse_model(&session.run_ok("grep -m1 '^model name' /proc/cpuinfo", QUICK)?)?;
+    let model = parse_model(&session.run_ok("sed -n '/^model name/{p;q}' /proc/cpuinfo", QUICK)?)?;
     let cores = count_cores(&session.run_ok(READ_CORES, QUICK)?)?;
     Ok(Cpu { cores, model })
 }
@@ -126,9 +128,10 @@ mod tests {
     #[test]
     fn parses_model() {
         assert_eq!(parse_model("model name\t: AMD Ryzen 9 9950X3D 16-Core Processor\n").unwrap(), "AMD Ryzen 9 9950X3D 16-Core Processor");
-        for line in ["model name\t: \n", "model\t\t: 68\n", "AMD Ryzen 9 9950X3D\n", ""] {
-            assert!(parse_model(line).is_err(), "{line:?}");
+        for line in ["model name\t: \n", "model\t\t: 68\n", "AMD Ryzen 9 9950X3D\n"] {
+            assert!(parse_model(line).unwrap_err().to_string().starts_with("unexpected"), "{line:?}");
         }
+        assert_eq!(parse_model("").unwrap_err().to_string(), "/proc/cpuinfo doesn't name the model");
     }
 
     #[test]
