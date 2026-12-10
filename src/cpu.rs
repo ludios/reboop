@@ -36,13 +36,13 @@ const SKU_WORDS: [&str; 4] = ["HX", "MAX", "MAX+", "PRO"];
 fn is_model_number(word: &str) -> bool {
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     let ordinal = ["st", "nd", "rd", "th"].iter().any(|suffix| word.strip_suffix(suffix).is_some_and(digits));
-    word.len() >= 3 && word.bytes().any(|byte| byte.is_ascii_digit()) && !word.contains('.') && !ordinal
+    word.chars().count() >= 3 && word.bytes().any(|byte| byte.is_ascii_digit()) && !word.contains('.') && !ordinal
 }
 
 /// Whether `word`, from a CPU's model, is a version, like the "v4" of a Xeon
-/// "E5-2680 v4".
+/// "E5-2680 v4", or the "V2" of a Xeon "E3-1230 V2".
 fn is_version(word: &str) -> bool {
-    word.strip_prefix('v').is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+    word.strip_prefix(['v', 'V']).is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 impl Cpu {
@@ -60,9 +60,13 @@ impl Cpu {
     /// Processor (Skylake, IBRS)".
     pub fn short_model(&self) -> String {
         let mut model = self.model.clone();
+        // A space in place of a sign, as in "Core(TM)2 Duo", except before a
+        // "-", as in "FX(tm)-8350"
         for sign in TRADEMARKS {
-            model = model.replace(sign, "");
+            model = model.replace(&format!("{sign}-"), "-").replace(sign, " ");
         }
+        // The model number of a Westmere-EX Xeon, like "E7- 4870", in one word
+        model = model.replace("- ", "-");
         if let Some((before, inside)) = model.split_once('(') {
             let first = inside.split([',', ')']).next().unwrap_or_default();
             model = format!("{before} {first}");
@@ -153,6 +157,9 @@ mod tests {
         assert_eq!(short("Intel(R) N100"), "N100");
         assert_eq!(short("Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz"), "E5-2680 v4");
         assert_eq!(short("Intel(R) Xeon(R) CPU           X5650  @ 2.67GHz"), "X5650");
+        assert_eq!(short("Intel(R) Xeon(R) CPU E3-1230 V2 @ 3.30GHz"), "E3-1230 V2");
+        assert_eq!(short("Intel(R) Xeon(R) CPU E7- 4870  @ 2.40GHz"), "E7-4870");
+        assert_eq!(short("Intel(R) Core(TM)2 Duo CPU     E8400  @ 3.00GHz"), "E8400");
         assert_eq!(short("Intel(R) Xeon(R) CPU @ 2.20GHz"), "? Xeon CPU @ 2.20GHz");
         // Some of qemu's generic models
         assert_eq!(short("AMD EPYC-Rome Processor"), "? EPYC-Rome");
